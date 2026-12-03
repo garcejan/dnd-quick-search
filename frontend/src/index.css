@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+/*
+  Design notes
+  - One accent (oxblood, ember in the dark), warm paper and ink neutrals. No gradients, no glass, no glow.
+  - Three faces with jobs: Cormorant Garamond for display, Alegreya for reading, Alegreya Sans for controls.
+  - Rulebook details: small-caps labels, a drop cap on the answer, stat-block tables, footnote-style sources.
+*/
+
+:root {
+  --paper: #f2ece1;
+  --paper-2: #e8dfcf;
+  --ink: #1f1a15;
+  --ink-2: #5b5145;
+  --rule: #d3c7b3;
+  --accent: #8c1c13;
+  --accent-ink: #f7f1e6;
+  --mark: #ead9c0;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #14110e;
+    --paper-2: #1e1a16;
+    --ink: #ece3d3;
+    --ink-2: #a69b8c;
+    --rule: #383029;
+    --accent: #d8573f;
+    --accent-ink: #14110e;
+    --mark: #33241c;
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-paper-2: var(--paper-2);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-rule: var(--rule);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-mark: var(--mark);
+
+  --font-display: "Cormorant Garamond Variable", "Cormorant Garamond", Georgia, serif;
+  --font-serif: "Alegreya Variable", "Alegreya", Georgia, serif;
+  --font-sans: "Alegreya Sans", ui-sans-serif, system-ui, sans-serif;
+
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@layer base {
+  html {
+    background: var(--paper);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    /* faint paper grain */
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.5 0 0 0 0 0.4 0 0 0 0 0.3 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  ::selection {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+}
+
+/* Short labels only: spaced capitals in the UI face. */
+@utility smallcaps {
+  text-transform: uppercase;
+  letter-spacing: 0.11em;
+  font-weight: 600;
+  font-variant-numeric: lining-nums;
+}
+
+@utility figures {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+/* The written answer: a page from a rulebook. */
+@layer components {
+  .answer {
+    font-family: var(--font-serif);
+    font-size: 1.1875rem;
+    line-height: 1.62;
+  }
+
+  .answer > * + * {
+    margin-top: 0.9em;
+  }
+
+  .answer.dropcap > p:first-child {
+    display: flow-root;
+  }
+
+  .answer.dropcap > p:first-child::first-letter {
+    float: left;
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 4.1em;
+    line-height: 0.8;
+    padding: 0.08em 0.1em 0 0;
+    color: var(--accent);
+  }
+
+  .answer strong {
+    font-weight: 700;
+  }
+
+  .answer ul,
+  .answer ol {
+    padding-left: 1.3em;
+  }
+
+  .answer ul {
+    list-style: none;
+  }
+
+  .answer ul > li {
+    position: relative;
+  }
+
+  .answer ul > li::before {
+    content: "";
+    position: absolute;
+    left: -0.95em;
+    top: 0.68em;
+    width: 0.32em;
+    height: 0.32em;
+    background: var(--accent);
+    transform: rotate(45deg);
+  }
+
+  .answer ol {
+    list-style: decimal;
+  }
+
+  .answer ol > li::marker {
+    color: var(--accent);
+    font-variant-numeric: lining-nums;
+  }
+
+  .answer li + li {
+    margin-top: 0.3em;
+  }
+
+  .answer h1,
+  .answer h2,
+  .answer h3,
+  .answer h4 {
+    font-family: var(--font-display);
+    font-weight: 650;
+    font-size: 1.45em;
+    line-height: 1.15;
+    color: var(--accent);
+    margin-top: 1.2em;
+  }
+
+  .answer code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 0.85em;
+    background: var(--paper-2);
+    padding: 0.1em 0.3em;
+  }
+
+  .answer a {
+    text-decoration: underline;
+    text-decoration-color: var(--rule);
+    text-underline-offset: 0.18em;
+  }
+
+  .answer a:hover {
+    text-decoration-color: var(--accent);
+  }
+
+  /* Tables look like a stat block: heavy rules top and bottom, small-caps header, banded rows. */
+  .answer table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-sans);
+    font-size: 0.86em;
+    font-variant-numeric: lining-nums tabular-nums;
+    border-top: 3px solid var(--accent);
+    border-bottom: 3px solid var(--accent);
+  }
+
+  .answer th {
+    text-align: left;
+    font-weight: 700;
+    font-variant-caps: all-small-caps;
+    letter-spacing: 0.06em;
+    padding: 0.5em 0.7em;
+    color: var(--accent);
+  }
+
+  .answer td {
+    padding: 0.4em 0.7em;
+    vertical-align: top;
+  }
+
+  .answer tbody tr:nth-child(odd) {
+    background: var(--paper-2);
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

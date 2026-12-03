@@ -1,0 +1,42 @@
+{"question": "What does Counterspell do?", "expected": ["spell:counterspell"], "kind": "exact"}
+{"question": "How much damage does Fireball deal?", "expected": ["spell:fireball"], "kind": "exact"}
+{"question": "how can I stop an enemy wizard from casting their spell", "expected": ["spell:counterspell"], "kind": "paraphrase"}
+{"question": "Which spell lets me come back to life a soul that died recently, within a minute?", "expected": ["spell:revivify"], "kind": "paraphrase"}
+{"question": "spell to talk with animals", "expected": ["spell:speak-with-animals"], "kind": "paraphrase"}
+{"question": "Is Hold Person a concentration spell?", "expected": ["spell:hold-person"], "kind": "exact"}
+{"question": "What is the range of Eldritch Blast?", "expected": ["spell:eldritch-blast"], "kind": "exact"}
+{"question": "cantrip that heals or stabilizes a dying creature", "expected": ["spell:spare-the-dying"], "kind": "paraphrase"}
+{"question": "spell that makes me invisible even when I attack", "expected": ["spell:greater-invisibility"], "kind": "paraphrase"}
+{"question": "How many uses of Arcane Recovery does a wizard get?", "expected": ["wizard"], "kind": "class"}
+{"question": "When does a fighter get Action Surge?", "expected": ["fighter"], "kind": "class"}
+{"question": "How does a rogue's Sneak Attack work?", "expected": ["rogue"], "kind": "class"}
+{"question": "What hit die does a barbarian use?", "expected": ["barbarian"], "kind": "class"}
+{"question": "How does barbarian rage work?", "expected": ["barbarian"], "kind": "class"}
+{"question": "What does a paladin's Divine Smite do?", "expected": ["paladin"], "kind": "class"}
+{"question": "How does Wild Shape work for druids?", "expected": ["druid"], "kind": "class"}
+{"question": "monk ki points and flurry of blows", "expected": ["monk"], "kind": "class"}
+{"question": "warlock pact boons", "expected": ["warlock"], "kind": "class"}
+{"question": "What does the School of Evocation give a wizard at level 2?", "expected": ["wizard:evocation"], "kind": "subclass"}
+{"question": "Sculpt Spells feature", "expected": ["wizard:evocation"], "kind": "subclass"}
+{"question": "Oath of Vengeance tenets", "expected": ["paladin:vengeance"], "kind": "subclass"}
+{"question": "battle master maneuvers superiority dice", "expected": ["fighter:battle-master", "fighter:battle-master:maneuvers"], "kind": "subclass"}
+{"question": "What does the Assassin rogue's Assassinate feature do?", "expected": ["rogue:assassin"], "kind": "subclass"}
+{"question": "Hexblade's Curse", "expected": ["warlock:hexblade"], "kind": "subclass"}
+{"question": "What does the Sentinel feat do?", "expected": ["feat:sentinel"], "kind": "exact"}
+{"question": "feat that lets me take -5 to hit for +10 damage with heavy weapons", "expected": ["feat:great-weapon-master"], "kind": "paraphrase"}
+{"question": "feat that gives a bonus to initiative and can't be surprised", "expected": ["feat:alert"], "kind": "paraphrase"}
+{"question": "War Caster feat concentration advantage", "expected": ["feat:war-caster"], "kind": "exact"}
+{"question": "What are the elf's racial traits?", "expected": ["lineage:elf"], "kind": "lineage"}
+{"question": "Does a tiefling have resistance to fire?", "expected": ["lineage:tiefling"], "kind": "lineage"}
+{"question": "Dragonborn breath weapon damage", "expected": ["lineage:dragonborn"], "kind": "lineage"}
+{"question": "halfling lucky trait reroll 1", "expected": ["lineage:halfling"], "kind": "lineage"}
+{"question": "Which lineage can fly and has talons?", "expected": ["lineage:aarakocra", "lineage:owlin"], "kind": "paraphrase"}
+{"question": "What skills does the Acolyte background give?", "expected": ["background:acolyte"], "kind": "exact"}
+{"question": "criminal background feature criminal contact", "expected": ["background:criminal"], "kind": "exact"}
+{"question": "How much can a Bag of Holding carry?", "expected": ["wondrous-items:bag-of-holding"], "kind": "exact"}
+{"question": "magic item that lets you breathe underwater", "expected": ["wondrous-items:cap-of-water-breathing", "wondrous-items:necklace-of-adaptation", "wondrous-items:potion-of-water-breathing", "wondrous-items:helm-of-underwater-action"], "kind": "paraphrase"}
+{"question": "Cloak of Displacement", "expected": ["wondrous-items:cloak-of-displacement"], "kind": "exact"}
+{"question": "What AC does plate armor give?", "expected": ["armor"], "kind": "item"}
+{"question": "How much damage does a longsword do?", "expected": ["weapons"], "kind": "item"}
+{"question": "Which 3rd-level spells can a wizard learn?", "expected": ["spells:wizard"], "kind": "list"}
+{"question": "artificer infusions list", "expected": ["artificer:infusions"], "kind": "class"}

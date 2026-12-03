@@ -1,0 +1,22 @@
+# Local development stack. Start the database with:
+#   docker compose up -d db
+# The API and ingest services are added in milestone M5 (Docker).
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: dnd
+      POSTGRES_PASSWORD: dnd
+      POSTGRES_DB: dnd
+    ports:
+      - "5433:5432"   # 5433 on the host, so it doesn't clash with a local Postgres
+    volumes:
+      - dnd-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dnd -d dnd"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  dnd-pgdata:

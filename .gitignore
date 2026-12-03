@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+build/
+dist/
+wheels/
+*.egg-info/
+.venv/
+.coverage
+.coverage.*
+htmlcov/
+
+# Tool caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Secrets and local config (keep the template)
+.env
+.env.*
+!.env.example
+.claude/
+
+# Notebooks
+.ipynb_checkpoints/
+__marimo__/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+src/dnd_search/web/dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
