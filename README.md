@@ -513,7 +513,7 @@ What the numbers say:
   real logged questions (`query_log`) before tuning further. Otherwise the weights just fit this set.
 
 Answer quality (faithfulness to sources, citation correctness) is not yet measured automatically. Today it is
-tracked through 👍/👎 feedback in `query_log`; an LLM-as-judge eval over logged questions is on the roadmap.
+tracked through Yes/No feedback in `query_log`; an LLM-as-judge eval over logged questions is on the roadmap.
 
 ```bash
 uv run python eval/run_eval.py --show-misses
