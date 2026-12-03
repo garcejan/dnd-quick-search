@@ -273,6 +273,137 @@ Apps Jobs for ingest and migrations. The image, configuration and database stay 
 choice affects only the infrastructure code. The plan uses AKS because the deployment is already written as
 Kustomize manifests (Deployment, CronJob, migration Job) and is meant to move to GitOps with Flux later.
 
+### 2.5 Database schema
+
+One PostgreSQL 17 database holds everything, with the `vector` (pgvector 0.8) and `pg_trgm` extensions. The
+schema is created by three Alembic migrations in
+[`src/dnd_search/db/migrations/versions/`](src/dnd_search/db/migrations/versions/), written as plain SQL.
+
+```mermaid
+erDiagram
+    raw_pages ||--o{ chunks : "split into"
+    chunks }o..o{ fts_lexemes : "word counts from tsv"
+    query_log }o..o{ raw_pages : "retrieved (JSON list of URLs)"
+    answer_cache |o..o{ query_log : "same question served from cache"
+    query_log ||--o{ query_classifications : "planned (M8)"
+    query_log ||--o| query_labels : "planned (M8)"
+
+    raw_pages {
+        text url PK "page URL"
+        text slug "spell:fireball"
+        text category "spell, class, subclass, item, ..."
+        text title
+        text html "page-content div only"
+        text markdown "parsed, normalized"
+        jsonb meta "level, school, classes, is_ua, is_homebrew, ..."
+        text content_hash "sha256 of markdown"
+        text indexed_hash "content_hash at last index run"
+        timestamptz sitemap_lastmod "drives incremental crawl"
+        timestamptz fetched_at
+        timestamptz last_seen_at
+        int missing_runs "soft delete after 2"
+        timestamptz deleted_at
+        text status "ok, redirect, http_error, parse_error"
+    }
+
+    chunks {
+        bigserial id PK
+        text page_url FK "raw_pages.url, on delete cascade"
+        int ord "UK with page_url"
+        text title "copied from page"
+        text category "copied from page, filter"
+        text heading_path "Wizard > Arcane Recovery"
+        text content "context line + body"
+        boolean is_ua "filter"
+        boolean is_homebrew "filter"
+        jsonb meta
+        tsvector tsv "generated: title A, heading B, body C"
+        vector embedding "768 dims, HNSW cosine"
+        text embed_model "re-embed when it changes"
+        text content_hash "re-embed when it changes"
+    }
+
+    fts_lexemes {
+        text word PK "stemmed word"
+        int ndoc "chunks containing it, for IDF"
+    }
+
+    query_log {
+        uuid id PK "query_id returned to the UI"
+        timestamptz ts
+        text session_id "from the login cookie, no IP"
+        text query
+        jsonb filters
+        text trace_id "Langfuse"
+        jsonb retrieved "url and category of each source"
+        text_array retrieved_categories
+        boolean answered
+        boolean llm_used "counts toward the daily cap"
+        boolean cached
+        int latency_ms
+        smallint feedback "-1 or 1"
+    }
+
+    answer_cache {
+        text key PK "sha256 of question, filters, k, model, prompt version"
+        text answer
+        jsonb sources "chunks the answer cites"
+        timestamptz created_at "TTL 7 days"
+    }
+
+    ingest_runs {
+        bigserial id PK
+        text kind "crawl, index, import"
+        timestamptz started_at
+        timestamptz finished_at
+        jsonb stats "pages fetched, chunks embedded, ..."
+        jsonb errors
+    }
+
+    query_classifications {
+        bigserial id PK
+        uuid query_id FK
+        text classifier "rules, llm_lite, embed_lr"
+        text classifier_version
+        boolean is_active "routing vs. shadow"
+        text primary_category
+        real confidence
+    }
+
+    query_labels {
+        uuid query_id PK, FK
+        text primary_category "human or teacher label"
+        text labeled_by
+    }
+```
+
+Solid lines are foreign keys. Dotted lines are links kept in data, not enforced by the database. The two
+`query_*` tables at the bottom are planned (§12, M8), and they are added by a migration that only creates new
+tables. Today's tables, in three groups:
+
+| Group | Table | What it holds | Key points |
+|---|---|---|---|
+| **Source mirror** | `raw_pages` | One row per wiki page (2,553 live) | `sitemap_lastmod` drives incremental crawls; `content_hash` vs. `indexed_hash` says which pages need re-chunking; `missing_runs` + `deleted_at` give a soft delete, so a wiki outage never removes data |
+| **Search index** | `chunks` | One row per chunk (7,424) | Generated `tsvector` with weights (title A, heading B, body C) and a **GIN** index; `vector(768)` with an **HNSW** index (cosine); `category`, `is_ua`, `is_homebrew` copied from the page so filters need no join; `embed_model` + `content_hash` say which chunks need re-embedding |
+| | `fts_lexemes` | 13,826 stemmed words with the number of chunks that contain each | Filled from `ts_stat` after every index run; gives the IDF weights for keyword ranking (§4.2) |
+| **App and operations** | `query_log` | One row per question | Feedback, the daily answer cap (`llm_used` today), latency and category analytics; no IP addresses; purged after 90 days |
+| | `answer_cache` | Answers keyed by a hash of the normalized question, filters, `k`, model and prompt version | 7-day TTL; emptied after every index run that changed something |
+| | `ingest_runs` | One row per crawl, index or import run | Counts and errors, for monitoring the scheduled job |
+
+**Indexes on `chunks`:** GIN on `tsv` (full-text), HNSW on `embedding` (vector), GIN on `meta`
+(`jsonb_path_ops`), B-tree on `category`, and a trigram GIN on `lower(title)`. The trigram index is meant for
+fuzzy title matching, which no query uses yet. On the full corpus the `chunks` table with its indexes is about
+78 MB (the HNSW index is 29 MB), and `raw_pages` is 12 MB.
+
+**Design choices in the schema:**
+- **Denormalized filter columns.** `title`, `category`, `is_ua` and `is_homebrew` are copied into `chunks`, so the
+  hybrid search query reads one table.
+- **Hashes instead of timestamps for change detection.** A page that the wiki re-saves without changes keeps
+  its hash, so nothing is re-chunked or re-embedded.
+- **The embedding model is stored per row.** Switching models re-embeds everything automatically. Only a model
+  with a different dimension needs a migration (`vector(768)`).
+- **Raw HTML is kept.** The parser can change and re-run over the stored pages without crawling again.
+
 ## 3. Key decisions and trade-offs
 
 Each decision below is written as a short decision record: the choice, the alternatives, and why.
@@ -520,14 +651,7 @@ knobs (`RETRIEVAL_K`, `RRF_K`, `W_FTS`, `W_VEC`, `TITLE_BOOST`) are settings too
 code change.
 
 ### Data model
-| Table | Holds |
-|---|---|
-| `raw_pages` | One row per wiki page: HTML, Markdown, metadata, content hash, sitemap date, status, soft-delete |
-| `chunks` | Text, heading path, generated weighted `tsvector` (GIN), `vector(768)` (HNSW), embed model, content hash |
-| `fts_lexemes` | Per-word chunk counts for IDF weighting |
-| `query_log` | Every question: filters, retrieved pages, latency, cached/limited flags, feedback |
-| `answer_cache` | Answer + sources by cache key |
-| `ingest_runs` | Counts and errors of each crawl/index run |
+See [§2.5 Database schema](#25-database-schema).
 
 ## 10. Development, tests and CI
 
