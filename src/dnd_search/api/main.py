@@ -11,6 +11,8 @@ needs a valid session (PLAN.md §7.2). Run locally with `uv run dnd serve`.
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,6 +39,7 @@ from dnd_search.api.schemas import (
 )
 from dnd_search.config import Settings, get_settings
 from dnd_search.db.session import get_engine
+from dnd_search.observability import flush as flush_traces
 from dnd_search.rag.chain import RagService, build_llm
 from dnd_search.retrieval.hybrid import SearchFilters, search
 from dnd_search.taxonomy import CATEGORIES
@@ -99,7 +102,18 @@ def _filters(f: Filters) -> SearchFilters:
 def create_app(settings: Settings | None = None, rag: RagService | None = None) -> FastAPI:
     """Build the app. Tests pass their own `rag` (fake embedder and LLM)."""
     settings = settings or get_settings()
-    app = FastAPI(title="D&D 5e Rules Search", version="0.2.0", docs_url="/docs" if settings.env == "local" else None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        flush_traces()  # send buffered Langfuse spans before the process exits
+
+    app = FastAPI(
+        title="D&D 5e Rules Search",
+        version="0.2.0",
+        docs_url="/docs" if settings.env == "local" else None,
+        lifespan=lifespan,
+    )
     app.add_middleware(SecurityMiddleware)
     dist: Path = settings.web_dist_dir
     if (dist / "assets").is_dir():

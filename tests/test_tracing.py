@@ -1,0 +1,180 @@
+"""Langfuse tracing against a local stand-in for the Langfuse API: no account, no network.
+
+The SDK sends spans as OTLP/HTTP protobuf to {LANGFUSE_BASE_URL}/api/public/otel/v1/traces; the stand-in
+records every request so the tests can check the trace tree a question produces."""
+
+import gzip
+import json
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from sqlalchemy import text
+
+from dnd_search import observability
+from dnd_search.config import get_settings
+from dnd_search.db.session import get_engine
+from tests.test_api import ANSWER, login, make_client, stream_events
+from tests.test_pipeline_db import ingested  # noqa: F401  (fixture)
+
+pytestmark = pytest.mark.db
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    def _reply(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else b""
+        if self.headers.get("content-encoding") == "gzip":
+            body = gzip.decompress(body)
+        self.server.requests.append((self.command, self.path, body))  # type: ignore[attr-defined]
+        reply = b'{"successes": [], "errors": []}'
+        self.send_response(207 if "ingestion" in self.path else 200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    do_POST = do_GET = _reply
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.fixture
+def langfuse(ingested, monkeypatch):  # noqa: F811  (after `ingested`, which turns tracing off)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    server.requests = []  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # The SDK keeps one exporter per public key for the whole process, so each test needs its own key.
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", f"pk-lf-test-{server.server_port}")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    get_settings.cache_clear()
+    observability.shutdown()
+    yield server
+    observability.shutdown()
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "")
+    get_settings.cache_clear()
+    server.shutdown()
+
+
+def _spans(server) -> list[dict]:
+    observability.flush()
+    spans = []
+    for method, path, body in server.requests:
+        if method != "POST" or not path.endswith("/otel/v1/traces"):
+            continue
+        request = ExportTraceServiceRequest.FromString(body)
+        for resource in request.resource_spans:
+            for scope in resource.scope_spans:
+                for span in scope.spans:
+                    attrs = {a.key: a.value for a in span.attributes}
+                    spans.append(
+                        {
+                            "name": span.name,
+                            "trace_id": span.trace_id.hex(),
+                            "id": span.span_id.hex(),
+                            "parent": span.parent_span_id.hex() or None,
+                            "attrs": {
+                                k: v.string_value or v.int_value or v.bool_value or v.double_value or v.array_value
+                                for k, v in attrs.items()
+                            },
+                        }
+                    )
+    return spans
+
+
+def _client(ingested, **overrides):  # noqa: F811
+    client, llm = make_client(get_settings(), **overrides)
+    assert login(client).status_code == 204
+    return client, llm
+
+
+def test_one_trace_per_question_with_retrieval_and_generation(langfuse):
+    client, _ = _client(None)
+    r = client.post("/ask/stream", json={"question": "How much damage does Fireball do?"})
+    done = stream_events(r)[-1][1]
+    spans = _spans(langfuse)
+
+    trace_ids = {s["trace_id"] for s in spans}
+    assert trace_ids == {done["query_id"].replace("-", "")}, "one trace, keyed by the query_log id"
+
+    root = next(s for s in spans if s["name"] == "dnd-ask")
+    by_id = {s["id"]: s for s in spans}
+    # With only a trace id, the SDK gives the root a made-up parent id; Langfuse shows it as the trace root.
+    assert root["parent"] not in by_id
+
+    def top(span: dict) -> dict:  # the child of the root this span hangs under
+        while by_id.get(span["parent"]) is not None and span["parent"] != root["id"]:
+            span = by_id[span["parent"]]
+        return span
+
+    names = {s["name"] for s in spans}
+    assert {"dnd-retrieve", "dnd-generate"} <= names
+    for name in ("dnd-retrieve", "dnd-generate"):
+        span = next(s for s in spans if s["name"] == name)
+        assert span["parent"] == root["id"], f"{name} hangs under the root span"
+    generations = [s for s in spans if s["attrs"].get("langfuse.observation.type") == "generation"]
+    assert generations and all(top(g)["name"] == "dnd-generate" for g in generations)
+
+    assert root["attrs"]["session.id"] or root["attrs"].get("langfuse.trace.session_id")
+    with get_engine().connect() as conn:
+        assert conn.execute(text("SELECT trace_id FROM query_log")).scalar_one() == root["trace_id"]
+    output = json.loads(root["attrs"]["langfuse.observation.output"])
+    assert output == {"answer": ANSWER}
+    meta = {k.removeprefix("langfuse.observation.metadata."): v for k, v in root["attrs"].items() if "metadata." in k}
+    assert meta["cached"] == "false" and meta["llm_used"] == "true" and meta["cited"] == "[1]"
+
+
+def test_cached_answer_is_traced_without_generation(langfuse):
+    client, llm = _client(None)
+    client.post("/ask", json={"question": "Fireball damage?"})
+    _spans(langfuse)  # send the first question's spans
+    langfuse.requests.clear()
+    second = client.post("/ask", json={"question": "fireball damage?"}).json()
+    spans = _spans(langfuse)
+    assert second["cached"] and llm.calls == 1
+    assert [s["name"] for s in spans] == ["dnd-ask"], "no retrieval, no LLM"
+    assert spans[0]["trace_id"] == second["query_id"].replace("-", "")
+    assert spans[0]["attrs"]["langfuse.observation.metadata.cached"] == "true"
+
+
+def test_feedback_becomes_a_score_on_the_trace(langfuse):
+    client, _ = _client(None)
+    query_id = client.post("/ask", json={"question": "Fireball damage?"}).json()["query_id"]
+    assert client.post("/feedback", json={"query_id": query_id, "value": -1}).status_code == 204
+    observability.flush()
+    scores = [s for m, p, b in langfuse.requests if m == "POST" and p.endswith("/scores") for s in json.loads(b)]
+    assert len(scores) == 1
+    assert scores[0]["name"] == "user_feedback" and scores[0]["value"] == -1
+    assert scores[0]["traceId"] == query_id.replace("-", "") and scores[0]["environment"] == "local"
+
+
+def test_tracing_off_without_keys(ingested):  # noqa: F811
+    assert observability.get_client() is None
+    assert observability.get_callbacks() == []
+    trace = observability.AskTrace(uuid.uuid4(), question="q")
+    assert trace.callbacks() == [] and trace.metadata() == {}
+    assert trace.active is False
+    trace.end(output="x")  # no-op
+
+
+def test_failed_generation_marks_the_trace_as_error(langfuse):
+    from dnd_search.ingest.embed import get_embedder
+    from dnd_search.rag.chain import RagService
+    from tests.test_api import CountingLLM
+
+    class BrokenLLM(CountingLLM):
+        def _stream(self, *args, **kwargs):
+            raise RuntimeError("503 UNAVAILABLE")
+
+    client, _ = _client(None)
+    settings = client.app.state.settings
+    client.app.state.rag = RagService(settings, get_embedder(settings), BrokenLLM(responses=["x"]))
+    events = stream_events(client.post("/ask/stream", json={"question": "Fireball damage?"}))
+    assert [e for e, _ in events][-2:] == ["error", "done"]
+    root = next(s for s in _spans(langfuse) if s["name"] == "dnd-ask")
+    assert root["attrs"]["langfuse.observation.level"] == "ERROR"
+    assert root["attrs"]["langfuse.observation.status_message"] == "generation failed: RuntimeError"

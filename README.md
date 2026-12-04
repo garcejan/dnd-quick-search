@@ -28,7 +28,7 @@ password, with rate limits and a daily cost cap.
 | **Retrieval quality** | hybrid **hit@5 0.95, MRR 0.87** on a 42-question golden set (vs. 0.79 / 0.66 for full-text alone) |
 | **Running cost** | indexing and search: $0 (local embeddings); one Gemini call per new question, capped per day |
 | **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · uv · GitHub Actions |
-| **Quality gates** | 71 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
+| **Quality gates** | 76 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
 
 The code is under the [MIT License](LICENSE). Wiki content is licensed under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Every chunk
@@ -334,7 +334,7 @@ erDiagram
         text session_id "from the login cookie, no IP"
         text query
         jsonb filters
-        text trace_id "Langfuse"
+        text trace_id "Langfuse trace (= id), when traced"
         jsonb retrieved "url and category of each source"
         text_array retrieved_categories
         boolean answered
@@ -578,8 +578,22 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 - `/healthz` (the process is up) and `/readyz` (the database answers and the index isn't empty).
 - `query_log`: latency, the categories retrieved, whether the answer was cached or limited, and user feedback.
   Plain SQL answers questions like "which categories get 👎 most often?".
-- LangChain callbacks are wired to **Langfuse**: tracing turns on when the keys are set, and a tracing
-  failure never breaks answering.
+- **Langfuse** traces, on when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (in `.env` or the
+  environment). Each web question is **one trace whose id is the `query_log` id**, so a log row, its trace and
+  its feedback join on one key:
+
+  ```
+  dnd-ask         question + filters → answer; metadata: cached, limited, llm_used, cited, latency
+  ├─ dnd-retrieve   query → ranked chunks with scores (~200 ms)
+  └─ dnd-generate   prompt → ChatGoogleGenerativeAI generation: model, input/output tokens → cost (~1 s)
+  ```
+
+  Traces carry the login session id (Langfuse groups a user's questions into a session), the environment
+  (`ENV`) and the prompt version, so answers can be compared across prompt changes. Cached and limited answers
+  are traced too, without a generation. A failed answer marks the trace `ERROR`. 👍/👎 become a
+  `user_feedback` score (1 / −1) on the trace. `LANGFUSE_SAMPLE_RATE` traces only a share of questions.
+  Question text goes to Langfuse, so use Langfuse's EU region or self-host it if that matters. Tracing failures
+  never break answering, and without keys it is a no-op.
 
 ### Known limits
 - Rate limits are kept **in memory, per process**: correct for one replica. With several replicas they move
@@ -679,7 +693,7 @@ uv run mypy
 uv run python eval/run_eval.py --show-misses
 ```
 
-- **71 tests**, and none needs an API key: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
+- **76 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
   spell, a class, a subclass, a lineage with tabs, an item, a feat, a background, a list page), and the
   pipeline and API tests use fake embeddings and a fake LLM.
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
@@ -705,7 +719,7 @@ src/dnd_search/
   api/                FastAPI app, auth, rate limits, answer cache, daily cap, query log, SSE streaming
   web/dist/           the built web UI (git-ignored; `npm --prefix frontend run build`)
   db/                 SQLAlchemy models and Alembic migrations
-  observability.py    Langfuse callback, a no-op without keys
+  observability.py    Langfuse: one trace per question, feedback scores; a no-op without keys
 frontend/             web UI: Vite, React, TypeScript, Tailwind CSS, Motion, React Three Fiber
 eval/                 golden questions and the retrieval eval
 tests/                unit and database tests, HTML fixtures
@@ -718,16 +732,16 @@ PLAN.md               full design, milestones and decision log
 
 ## 12. Status and roadmap
 
-**Done (M0–M5):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
+**Done (M0–M6):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
 harness, the RAG chain, the CLI, the FastAPI app with streaming UI, auth, rate limits, cost cap, answer cache,
 query log with feedback, CI with security scanning, and one Docker image (non-root, model baked in, runs
-offline) with a compose stack and an image build, smoke test and Trivy scan in CI.
+offline) with a compose stack and an image build, smoke test and Trivy scan in CI, and Langfuse tracing
+(one trace per question with retrieval and generation spans, token cost, session, feedback scores).
 
 **Next**, in order (details in [PLAN.md](PLAN.md)):
 
 | Milestone | What | Why |
 |---|---|---|
-| M6 | Langfuse traces verified end to end (retrieval and generation spans, cost per answer) | See where latency and money go |
 | M7 | Cloud deployment: managed Postgres with pgvector in a private network, the API as a container behind HTTPS, ingest as a scheduled job, migrations as a one-off job, deploy from GitHub Actions with OIDC (no stored cloud secrets), rollback to the previous image | Run it for real |
 | M8 | Query classifier ("System 1"): rules first, then a small model, logged in shadow mode next to the live path | Know what people ask; route or short-circuit out-of-scope questions |
 | M9 | Trained classifier + routing, kept only if the retrieval eval doesn't drop | Measure before adding complexity |
