@@ -6,7 +6,7 @@
 # The embedding model is baked in, so containers start without a 440 MB download and need no Hugging Face access.
 
 # ---------- web UI ----------
-FROM node:22-trixie-slim AS web
+FROM node:26-trixie-slim AS web
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
