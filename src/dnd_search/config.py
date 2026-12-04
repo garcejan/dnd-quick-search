@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -91,6 +91,14 @@ class Settings(BaseSettings):
 
     answer_cache_ttl_days: int = 7
     query_log_retention_days: int = 90
+
+    # Langfuse tracing (observability.py): on when both keys are set, a no-op otherwise.
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = Field(
+        default="https://cloud.langfuse.com", validation_alias=AliasChoices("langfuse_base_url", "langfuse_host")
+    )
+    langfuse_sample_rate: float = Field(default=1.0, ge=0, le=1)  # share of questions traced
 
 
 # Hash of the password "dev", used only when ENV=local and APP_PASSWORD_HASH is not set.

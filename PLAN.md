@@ -446,12 +446,30 @@ The URL is public and the app uses **Gemini**, so every answer costs money. A sh
 
 ---
 
-## 9. Observability with Langfuse (phase 2, wired up early)
+## 9. Observability with Langfuse (built in M6)
 
-- `observability.get_callbacks()` returns `[langfuse.langchain.CallbackHandler()]` when `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_HOST` are set, and `[]` otherwise. Pass it via `chain.invoke(..., config={"callbacks": cbs, "metadata": {...}})`.
-- Every `/ask` becomes one trace with spans for retrieval (query, filters, top-k with scores) and generation (prompt, tokens, cost, latency). Attach `session_id` and `user_id` when present.
-- Later: manage prompts in Langfuse Prompt Management, run eval datasets, and collect user feedback scores (👍/👎 via `POST /feedback`).
-- Hosting: Langfuse Cloud to start, or self-host with the official Helm chart. It needs Postgres, ClickHouse, Redis and S3/MinIO, so it is heavier than this app.
+- Config lives in `Settings` (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` or the older
+  `LANGFUSE_HOST`, `LANGFUSE_SAMPLE_RATE`), so keys in `.env` work for `uv run dnd ...`, not only exported
+  variables. No keys → every call is a no-op. The client is built with `environment=ENV`.
+- **One trace per web question; trace id = `query_log.id`** (a uuid4's hex is a valid Langfuse trace id), also
+  written to `query_log.trace_id`. `observability.AskTrace` opens the root span `dnd-ask` (question, filters →
+  answer and outcome metadata) and gives LangChain a `CallbackHandler(trace_context={trace_id, parent_span_id})`,
+  so `dnd-retrieve` and `dnd-generate` hang under it.
+- Everything is passed explicitly, not through the OpenTelemetry context: the streamed answer runs step by step
+  in Starlette's thread pool, where a context opened in one step is gone in the next.
+- The session id goes on the root span (`propagate_attributes`) and on LangChain runs (`langfuse_session_id`
+  metadata); the prompt version is the trace version.
+- Cached and limited answers produce a trace without a generation; failures set level `ERROR` with a short
+  status message. 👍/👎 → `create_score("user_feedback", ±1, trace_id=...)`.
+- Cost: the generation carries the model name (`gemini-2.5-flash`) and token usage; Langfuse prices it from its
+  model table.
+- Flushed on API shutdown (FastAPI lifespan) and after `dnd ask`.
+- Tested against a local HTTP stand-in for the Langfuse API that decodes the OTLP spans (`tests/test_tracing.py`):
+  trace tree, ids, session, outcome metadata, cached path, error path, feedback score. No account or network
+  needed. A manual run with real Gemini showed usage on the generation (e.g. 2,339 in / 106 out tokens).
+- Later: Prompt Management, eval datasets in Langfuse, LLM-as-judge scores on logged questions.
+- Hosting: Langfuse Cloud to start, or self-host with the official Helm chart. It needs Postgres, ClickHouse,
+  Redis and S3/MinIO, so it is heavier than this app.
 
 ---
 
@@ -610,7 +628,7 @@ The scraping itself stays in the K8s `CronJob`, not in GitHub Actions: the datab
 | **M4** | RAG + API | `dnd ask` and `POST /ask` return cited answers. `/search`, `/healthz`, `/readyz` work. Integration test runs against a seeded DB |
 | **M4b** | Simple web UI + password + guards | Opening the app shows the password page; a wrong password is refused and rate-limited; after login the `GET /` page works on desktop and mobile; answers stream with clickable citations; 👍/👎 saved. Rate limits, input limits, daily budget cap and answer cache active (§7.1, §7.2). CSP header set |
 | **M5** ✅ | Docker | The image builds and the full stack runs via compose: migrate → import snapshot → log in → ask. CI builds and Trivy-scans the image on every PR |
-| **M6** | Langfuse | Traces show up in Langfuse with retrieval and generation spans. The app works the same with keys unset |
+| **M6** ✅ | Langfuse | Traces show up in Langfuse with retrieval and generation spans. The app works the same with keys unset |
 | **M7** | Kubernetes (Azure AKS) | Bicep provisions the Azure resources (§11.1). The `azure` overlay deploys to AKS. The CronJob runs once successfully and exports the snapshot to Blob. Gateway is public over HTTPS, the password page protects the app, and SSE streaming works through it. **`deploy.yml` deploys automatically on merge to `main` after your approval**, with migrations, smoke test and rollback; `infra.yml`, `eval.yml` and `snapshot.yml` run (§11.2) |
 | **M8** | System 1 intent logging | Classifiers A (rules) + B (flash-lite) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |
 | **M9** | Trained classifier + routing | Classifier C trained on synthetic + logged queries, compared in shadow mode. Optional soft category boost in retrieval and an `out_of_scope` short-circuit, kept only if the retrieval eval does not drop |

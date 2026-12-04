@@ -140,7 +140,12 @@ def ask_cmd(
 
     settings = get_settings()
     rag = RagService(settings, get_embedder(settings), build_llm(settings))
-    result = rag.ask(question, filters=_filters(category, include_ua, include_homebrew), k=k)
+    from dnd_search.observability import flush
+
+    try:
+        result = rag.ask(question, filters=_filters(category, include_ua, include_homebrew), k=k)
+    finally:
+        flush()
     typer.echo(result.answer)
     typer.echo("\nSources:")
     for c in result.citations:

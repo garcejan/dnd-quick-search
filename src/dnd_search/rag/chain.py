@@ -14,7 +14,7 @@ from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda, R
 
 from dnd_search.config import Settings
 from dnd_search.ingest.embed import Embedder
-from dnd_search.observability import get_callbacks
+from dnd_search.observability import AskTrace, get_callbacks
 from dnd_search.rag.prompts import PROMPT
 from dnd_search.retrieval.hybrid import HybridRetriever, SearchFilters
 
@@ -121,28 +121,30 @@ class RagService:
         )
 
     # The web API splits retrieval from generation so it can send sources first, use the answer cache,
-    # and stream tokens.
-    def _config(self, run_name: str, metadata: dict[str, Any] | None) -> RunnableConfig:
-        return {"callbacks": get_callbacks(), "run_name": run_name, "metadata": metadata or {}}
+    # and stream tokens. `trace` puts both runs under one Langfuse trace (see observability.AskTrace).
+    def _config(self, run_name: str, trace: AskTrace | None) -> RunnableConfig:
+        if trace is None:
+            return {"callbacks": get_callbacks(), "run_name": run_name}
+        return {"callbacks": trace.callbacks(), "run_name": run_name, "metadata": trace.metadata()}
 
     def retrieve(
         self,
         question: str,
         filters: SearchFilters | None = None,
         k: int | None = None,
-        metadata: dict[str, Any] | None = None,
+        trace: AskTrace | None = None,
     ) -> list[Document]:
-        return self.retriever(filters, k).invoke(question, config=self._config("dnd-retrieve", metadata))
+        return self.retriever(filters, k).invoke(question, config=self._config("dnd-retrieve", trace))
 
     def _generator(self) -> Runnable:
         return PROMPT | self.llm | StrOutputParser()
 
-    def generate(self, question: str, docs: list[Document], metadata: dict[str, Any] | None = None) -> str:
+    def generate(self, question: str, docs: list[Document], trace: AskTrace | None = None) -> str:
         return self._generator().invoke(
-            {"context": format_docs(docs), "question": question}, config=self._config("dnd-generate", metadata)
+            {"context": format_docs(docs), "question": question}, config=self._config("dnd-generate", trace)
         )
 
-    def stream(self, question: str, docs: list[Document], metadata: dict[str, Any] | None = None) -> Iterator[str]:
+    def stream(self, question: str, docs: list[Document], trace: AskTrace | None = None) -> Iterator[str]:
         yield from self._generator().stream(
-            {"context": format_docs(docs), "question": question}, config=self._config("dnd-generate", metadata)
+            {"context": format_docs(docs), "question": question}, config=self._config("dnd-generate", trace)
         )
