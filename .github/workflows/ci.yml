@@ -64,3 +64,38 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build # type-checks (tsc -b), then bundles into src/dnd_search/web/dist
+
+  image:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: dnd-quick-search:ci
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm "$IMAGE" --help
+          # The baked-in model loads offline (HF_HUB_OFFLINE=1 in the image).
+          docker run --rm --network none --entrypoint python "$IMAGE" -c \
+            "from dnd_search.config import get_settings as g; from dnd_search.ingest.embed import get_embedder as e; \
+            assert len(e(g()).embed_query('fireball')) == 768"
+          docker run -d --name api -p 8000:8000 -e ENV=test \
+            -e APP_PASSWORD_HASH='x' -e SESSION_SECRET='ci-only-not-a-secret' "$IMAGE"
+          for _ in $(seq 30); do curl -fsS http://localhost:8000/healthz && break; sleep 1; done
+          curl -fsS http://localhost:8000/healthz
+          curl -fsS http://localhost:8000/ | grep -q '<div id="root">'
+          docker rm -f api
+      # Pinned to a commit: action tags can be moved.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"

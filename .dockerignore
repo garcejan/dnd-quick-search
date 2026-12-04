@@ -1,0 +1,25 @@
+# Only what the Dockerfile copies is needed: pyproject.toml, uv.lock, README.md, LICENSE, src/, frontend/, data/snapshot/
+.git
+.github
+.claude
+.venv
+.env
+.env.*
+**/__pycache__
+**/*.py[cod]
+.ruff_cache
+.mypy_cache
+.pytest_cache
+.ipynb_checkpoints
+__marimo__
+ntb
+tests
+eval
+frontend/node_modules
+frontend/dist
+**/*.tsbuildinfo
+src/dnd_search/web/dist
+*.log
+.DS_Store
+.idea
+.vscode

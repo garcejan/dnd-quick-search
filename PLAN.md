@@ -457,27 +457,34 @@ The URL is public and the app uses **Gemini**, so every answer costs money. A sh
 
 ## 10. Containerization
 
-**Dockerfile** (multi-stage, uv):
-```dockerfile
-FROM ghcr.io/astral-sh/uv:python3.15-bookworm-slim AS build   # or 3.14 (see the note in §3)
-WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-COPY src ./src
-RUN uv sync --frozen --no-dev
+**Dockerfile** ([`Dockerfile`](Dockerfile), built in M5): three stages.
 
-FROM python:3.15-slim-bookworm
-RUN useradd -u 10001 app
-WORKDIR /app
-COPY --from=build /app /app
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
-USER 10001
-EXPOSE 8000
-ENTRYPOINT ["dnd"]
-CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
-```
-**compose.yaml** runs `db` (`pgvector/pgvector:pg17`, a volume, a healthcheck), `migrate` (`alembic upgrade head`, one-shot), `api`, and an `ingest` profile. Later it also runs `langfuse` from their compose file.
+1. `web` (`node:22-trixie-slim`): `npm ci && npm run build`, which writes the UI bundle to `src/dnd_search/web/dist`.
+2. `build` (`ghcr.io/astral-sh/uv:python3.15-trixie-slim` + `build-essential`, because `zstandard` has no
+   Python 3.15 arm64 wheel): `uv sync --frozen --no-default-groups` (no dev or notebook groups; CPU-only torch on
+   Linux), then the embedding model is downloaded into `HF_HOME=/app/models` *before* `COPY src`, so code changes
+   don't re-download it. The project is installed editable, so `config.PROJECT_ROOT` is `/app`.
+3. runtime (`python:3.15-slim-trixie`): Debian security upgrades, **system pip removed** (its vendored
+   msgpack/urllib3/pkg_resources were the scanner's only Python findings), user `10001`, the venv, model, UI
+   bundle and `data/snapshot/` copied in. `HF_HUB_OFFLINE=1`, `LOCAL_EMBED_DEVICE=cpu`. `ENTRYPOINT ["dnd"]`,
+   default `CMD serve --host 0.0.0.0 --port 8000`; the same image runs `db upgrade`, `ingest run` and
+   `ingest import`.
+
+Size is ~2 GB: CPU torch (~700 MB), the model (418 MB), transformers/scipy/sklearn. Swapping torch for ONNX
+Runtime could halve it later; not worth it yet.
+
+**Memory:** indexing on CPU with the default batch of 32 was OOM-killed in a 2 GB Docker VM. The compose
+`seed`/`ingest` jobs use `LOCAL_EMBED_BATCH_SIZE=8`. The K8s CronJob (M7) needs a memory limit of ≥ 2 Gi or the
+same small batch.
+
+**compose.yaml** runs `db` (`pgvector/pgvector:pg17`, a volume, a healthcheck), `migrate` (`dnd db upgrade`,
+one-shot), `api` (waits for `migrate` to succeed; host port `API_PORT`, default 8000, bound to 127.0.0.1), and two
+profile jobs: `seed` (import the bundled snapshot, then index) and `ingest` (crawl + index). Later it also runs
+`langfuse` from their compose file.
+
+**CI** (`ci.yml`, job `image`): Buildx build with the GitHub Actions cache, a smoke test (CLI, offline model load
+with `--network none`, `/healthz`, the UI page), then Trivy (pinned to a commit SHA) failing on fixable HIGH or
+CRITICAL findings. Dependabot also watches the Dockerfile's base images.
 
 ---
 
@@ -602,7 +609,7 @@ The scraping itself stays in the K8s `CronJob`, not in GitHub Actions: the datab
 | **M3** | Hybrid retrieval | `dnd search` works in all 3 modes. Golden set written. Hybrid hit@5 ≥ 0.85 |
 | **M4** | RAG + API | `dnd ask` and `POST /ask` return cited answers. `/search`, `/healthz`, `/readyz` work. Integration test runs against a seeded DB |
 | **M4b** | Simple web UI + password + guards | Opening the app shows the password page; a wrong password is refused and rate-limited; after login the `GET /` page works on desktop and mobile; answers stream with clickable citations; 👍/👎 saved. Rate limits, input limits, daily budget cap and answer cache active (§7.1, §7.2). CSP header set |
-| **M5** | Docker | The image builds and the full stack runs via compose: migrate → import snapshot → log in → ask. CI builds and Trivy-scans the image on every PR |
+| **M5** ✅ | Docker | The image builds and the full stack runs via compose: migrate → import snapshot → log in → ask. CI builds and Trivy-scans the image on every PR |
 | **M6** | Langfuse | Traces show up in Langfuse with retrieval and generation spans. The app works the same with keys unset |
 | **M7** | Kubernetes (Azure AKS) | Bicep provisions the Azure resources (§11.1). The `azure` overlay deploys to AKS. The CronJob runs once successfully and exports the snapshot to Blob. Gateway is public over HTTPS, the password page protects the app, and SSE streaming works through it. **`deploy.yml` deploys automatically on merge to `main` after your approval**, with migrations, smoke test and rollback; `infra.yml`, `eval.yml` and `snapshot.yml` run (§11.2) |
 | **M8** | System 1 intent logging | Classifiers A (rules) + B (flash-lite) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |

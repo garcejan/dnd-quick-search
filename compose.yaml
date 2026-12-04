@@ -1,6 +1,20 @@
-# Local development stack. Start the database with:
-#   docker compose up -d db
-# The API and ingest services are added in milestone M5 (Docker).
+# Local stack (PLAN.md §10).
+#   Database only (for `uv run dnd ...` on the host):  docker compose up -d db
+#   Full stack (migrate, then the API on http://localhost:8000):  docker compose up --build api
+#   Seed an empty database from the bundled snapshot (no network):  docker compose run --rm seed
+#   Crawl the wiki and update the index (what the scheduled job runs):  docker compose run --rm ingest
+# Settings come from .env (GOOGLE_API_KEY etc.); DATABASE_URL is overridden to reach the db service.
+# Without APP_PASSWORD_HASH and with ENV unset (= local), the password is "dev".
+
+x-app: &app
+  build: .
+  image: dnd-quick-search:local
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+psycopg://dnd:dnd@db:5432/dnd
+
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -17,6 +31,52 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  migrate:
+    <<: *app
+    command: ["db", "upgrade"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"   # API_PORT=8080 docker compose up api, if 8000 is taken
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  seed:
+    <<: *app
+    profiles: ["seed"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://dnd:dnd@db:5432/dnd
+      # Smaller batches keep peak memory under ~1 GB (Docker Desktop VMs often have only 2 GB in all).
+      LOCAL_EMBED_BATCH_SIZE: ${LOCAL_EMBED_BATCH_SIZE:-8}
+    entrypoint: ["sh", "-c"]
+    command: ["dnd ingest import && dnd ingest index"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  ingest:
+    <<: *app
+    profiles: ["ingest"]
+    command: ["ingest", "run"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://dnd:dnd@db:5432/dnd
+      LOCAL_EMBED_BATCH_SIZE: ${LOCAL_EMBED_BATCH_SIZE:-8}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   dnd-pgdata:

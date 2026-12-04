@@ -610,6 +610,23 @@ http://localhost:5173. Vite reloads on every save and passes API calls through t
 To mirror the live wiki instead of using the snapshot, run `uv run dnd ingest crawl`: ~2,600 pages, ~45 minutes
 at 1 request/s the first time, a few minutes after that.
 
+**Everything in Docker** (no uv or Node on the host): one image runs the API, the migrations and the ingest
+jobs, with the web UI built in and the embedding model baked in (no download at start, works offline).
+
+```bash
+docker compose up --build api   # db → migrate → API on http://localhost:8000 (password: dev)
+docker compose run --rm seed    # first time only: import the bundled snapshot and index it
+docker compose run --rm ingest  # crawl the live wiki and update the index (what the scheduled job runs)
+```
+
+The compose services read `.env` but point `DATABASE_URL` at the `db` service. They share the `dnd-pgdata`
+volume with `docker compose up -d db`, so an index you built with `uv run` is already there. If port 8000 is
+taken, use `API_PORT=8080 docker compose up api`.
+
+Indexing inside Docker runs on CPU only. In a small Docker VM (2 CPUs, 2 GB) a full `seed` takes about an hour,
+so on a Mac it is much faster to index once on the host (`uv run dnd ingest index`, ~3 min on the Apple GPU) into
+the same volume. The compose jobs embed in batches of 8 (`LOCAL_EMBED_BATCH_SIZE`) so they fit in 2 GB.
+
 ## 9. CLI, API and configuration
 
 ### CLI
@@ -668,8 +685,9 @@ uv run python eval/run_eval.py --show-misses
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
   most of the logic lives in SQL. They are skipped when Postgres isn't running.
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every PR and push to `main`: lockfile
-  check, ruff, ruff format, mypy, pytest against a pgvector service container, and a type-check and build of
-  the web UI.
+  check, ruff, ruff format, mypy, pytest against a pgvector service container, a type-check and build of
+  the web UI, and a build of the Docker image with a smoke test (CLI, offline model load, `/healthz`, UI page)
+  and a Trivy scan that fails on fixable HIGH or CRITICAL vulnerabilities.
 - **Security** ([`.github/workflows/security.yml`](.github/workflows/security.yml)): CodeQL, gitleaks and
   dependency review on every PR, plus a weekly run.
 
@@ -693,20 +711,22 @@ eval/                 golden questions and the retrieval eval
 tests/                unit and database tests, HTML fixtures
 data/snapshot/        offline snapshot of the wiki (CC BY-SA 3.0)
 ntb/                  notebooks (LLM playground)
+Dockerfile            one image: web UI build, Python deps, baked-in embedding model, non-root runtime
+compose.yaml          db, migrate, api, and the seed / ingest jobs
 PLAN.md               full design, milestones and decision log
 ```
 
 ## 12. Status and roadmap
 
-**Done (M0–M4b):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
+**Done (M0–M5):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
 harness, the RAG chain, the CLI, the FastAPI app with streaming UI, auth, rate limits, cost cap, answer cache,
-query log with feedback, and CI with security scanning.
+query log with feedback, CI with security scanning, and one Docker image (non-root, model baked in, runs
+offline) with a compose stack and an image build, smoke test and Trivy scan in CI.
 
 **Next**, in order (details in [PLAN.md](PLAN.md)):
 
 | Milestone | What | Why |
 |---|---|---|
-| M5 | Docker image (one image, two entrypoints: `serve` and `ingest run`), with the embedding model baked in | Reproducible deploys, no 440 MB download at start |
 | M6 | Langfuse traces verified end to end (retrieval and generation spans, cost per answer) | See where latency and money go |
 | M7 | Cloud deployment: managed Postgres with pgvector in a private network, the API as a container behind HTTPS, ingest as a scheduled job, migrations as a one-off job, deploy from GitHub Actions with OIDC (no stored cloud secrets), rollback to the previous image | Run it for real |
 | M8 | Query classifier ("System 1"): rules first, then a small model, logged in shadow mode next to the live path | Know what people ask; route or short-circuit out-of-scope questions |
