@@ -28,7 +28,7 @@ password, with rate limits and a daily cost cap.
 | **Retrieval quality** | hybrid **hit@5 0.95, MRR 0.87** on a 42-question golden set (vs. 0.79 / 0.66 for full-text alone) |
 | **Running cost** | indexing and search: $0 (local embeddings); one Gemini call per new question, capped per day |
 | **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · uv · GitHub Actions |
-| **Quality gates** | 76 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
+| **Quality gates** | 99 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
 
 The code is under the [MIT License](LICENSE). Wiki content is licensed under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Every chunk
@@ -285,8 +285,8 @@ erDiagram
     chunks }o..o{ fts_lexemes : "word counts from tsv"
     query_log }o..o{ raw_pages : "retrieved (JSON list of URLs)"
     answer_cache |o..o{ query_log : "same question served from cache"
-    query_log ||--o{ query_classifications : "planned (M8)"
-    query_log ||--o| query_labels : "planned (M8)"
+    query_log ||--o{ query_classifications : "labels per classifier"
+    query_log ||--o| query_labels : "hand-checked label"
 
     raw_pages {
         text url PK "page URL"
@@ -363,7 +363,7 @@ erDiagram
     query_classifications {
         bigserial id PK
         uuid query_id FK
-        text classifier "rules, llm_lite, embed_lr"
+        text classifier "rules, llm_lite"
         text classifier_version
         boolean is_active "routing vs. shadow"
         text primary_category
@@ -378,8 +378,8 @@ erDiagram
 ```
 
 Solid lines are foreign keys. Dotted lines are links kept in data, not enforced by the database. The two
-`query_*` tables at the bottom are planned (§12, M8), and they are added by a migration that only creates new
-tables. Today's tables, in three groups:
+`query_*` tables at the bottom (M8) were added by a migration that only creates new tables, and deleting a
+`query_log` row (retention) deletes its labels too. Today's tables, in three groups:
 
 | Group | Table | What it holds | Key points |
 |---|---|---|---|
@@ -519,6 +519,26 @@ tracked through Yes/No feedback in `query_log`; an LLM-as-judge eval over logged
 uv run python eval/run_eval.py --show-misses
 ```
 
+**Query classifiers** ("System 1", M8). Every question is also labeled with what it is about (spell, class,
+subclass, lineage, feat, background, item, rules, character creation, lore, other, out of scope) by two
+classifiers that run next to the search and never delay the answer. `eval/intent_golden.jsonl` holds 147
+hand-labeled questions, 8–16 per label, including injection attempts and other games:
+
+| Classifier | Accuracy | Macro-F1 | p50 / p95 latency | Cost |
+|---|---|---|---|---|
+| `rules`: page-title lookup + keyword lists | 0.93 | 0.92 | < 1 ms | free |
+| **`llm_lite`**: `gemini-3.5-flash-lite`, structured output, few-shot | **0.99** | **0.99** | 603 / 1,174 ms | ~560 in + 40 out tokens per question |
+
+Both numbers are optimistic: the rules keyword lists were tuned while looking at this set, and a few of the
+LLM prompt's examples resemble questions in it. The honest test is real logged questions, labeled over time in
+`query_labels`. The LLM is the active classifier; the rules one runs in shadow mode, so `dnd stats intents`
+shows how often they agree. On the Gemini free tier the small model allows 15 requests a minute; questions
+beyond that are logged as `unknown`.
+
+```bash
+uv run python eval/run_intent_eval.py --show-misses   # paced to the free tier: ~11 minutes for the LLM
+```
+
 ## 6. Answer generation and guardrails
 
 Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa.py`](src/dnd_search/api/qa.py).
@@ -577,7 +597,9 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 ### Observability
 - `/healthz` (the process is up) and `/readyz` (the database answers and the index isn't empty).
 - `query_log`: latency, the categories retrieved, whether the answer was cached or limited, and user feedback.
-  Plain SQL answers questions like "which categories get 👎 most often?".
+- `query_classifications`: what each question is about, per classifier. `dnd stats intents --since 7d` prints
+  the category mix, the most-asked spells, classes and items, the share of 👎 per category, and how often each
+  classifier agrees with retrieval and with the active one.
 - **Langfuse** traces, on when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (in `.env` or the
   environment). Each web question is **one trace whose id is the `query_log` id**, so a log row, its trace and
   its feedback join on one key:
@@ -590,7 +612,8 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 
   Traces carry the login session id (Langfuse groups a user's questions into a session), the environment
   (`ENV`) and the prompt version, so answers can be compared across prompt changes. Cached and limited answers
-  are traced too, without a generation. A failed answer marks the trace `ERROR`. 👍/👎 become a
+  are traced too, without a generation. A failed answer marks the trace `ERROR`. Each classifier's label is
+  an `intent-<name>` span, and the active one tags the trace (`intent:spell`) for filtering in Langfuse. 👍/👎 become a
   `user_feedback` score (1 / −1) on the trace. `LANGFUSE_SAMPLE_RATE` traces only a share of questions.
   Question text goes to Langfuse, so use Langfuse's EU region or self-host it if that matters. Tracing failures
   never break answering, and without keys it is a no-op.
@@ -656,6 +679,8 @@ the same volume. The compose jobs embed in batches of 8 (`LOCAL_EMBED_BATCH_SIZE
 | `dnd serve [--reload]` | Run the web app and API |
 | `dnd auth hash-password` | Make an `APP_PASSWORD_HASH` (asks for the password, prints the hash) |
 | `dnd logs purge` | Delete query logs older than `QUERY_LOG_RETENTION_DAYS` and expired cached answers |
+| `dnd intent classify "question" [-c rules]` | Show what each query classifier says about a question (nothing saved) |
+| `dnd stats intents [--since 7d]` | Category mix, most-asked things, 👎 per category, and classifier comparison |
 
 Unearthed Arcana and homebrew content is indexed, but left out of results unless you ask for it.
 
@@ -693,7 +718,7 @@ uv run mypy
 uv run python eval/run_eval.py --show-misses
 ```
 
-- **76 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
+- **99 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
   spell, a class, a subclass, a lineage with tabs, an item, a feat, a background, a list page), and the
   pipeline and API tests use fake embeddings and a fake LLM.
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
@@ -720,6 +745,7 @@ src/dnd_search/
   web/dist/           the built web UI (git-ignored; `npm --prefix frontend run build`)
   db/                 SQLAlchemy models and Alembic migrations
   observability.py    Langfuse: one trace per question, feedback scores; a no-op without keys
+  intent/             query classifiers ("System 1"): rules, small LLM, runner that logs their labels
 frontend/             web UI: Vite, React, TypeScript, Tailwind CSS, Motion, React Three Fiber
 eval/                 golden questions and the retrieval eval
 tests/                unit and database tests, HTML fixtures
@@ -732,19 +758,21 @@ PLAN.md               full design, milestones and decision log
 
 ## 12. Status and roadmap
 
-**Done (M0–M6):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
+**Done (M0–M6, M8):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
 harness, the RAG chain, the CLI, the FastAPI app with streaming UI, auth, rate limits, cost cap, answer cache,
 query log with feedback, CI with security scanning, and one Docker image (non-root, model baked in, runs
 offline) with a compose stack and an image build, smoke test and Trivy scan in CI, and Langfuse tracing
-(one trace per question with retrieval and generation spans, token cost, session, feedback scores).
+(one trace per question with retrieval and generation spans, token cost, session, feedback scores), and
+query classifiers that label every question in shadow mode, with an eval set and `dnd stats intents`.
 
 **Next**, in order (details in [PLAN.md](PLAN.md)):
 
 | Milestone | What | Why |
 |---|---|---|
 | M7 | Cloud deployment: managed Postgres with pgvector in a private network, the API as a container behind HTTPS, ingest as a scheduled job, migrations as a one-off job, deploy from GitHub Actions with OIDC (no stored cloud secrets), rollback to the previous image | Run it for real |
-| M8 | Query classifier ("System 1"): rules first, then a small model, logged in shadow mode next to the live path | Know what people ask; route or short-circuit out-of-scope questions |
 | M9 | Trained classifier + routing, kept only if the retrieval eval doesn't drop | Measure before adding complexity |
+
+M7 waits for the Azure details (subscription, region, domain, staging). M9 needs labeled real questions first.
 
 **What would change at 10× the traffic:** move rate limits to Redis so replicas share them; put a
 connection pooler (PgBouncer) in front of Postgres; run several API replicas (the index is already

@@ -48,6 +48,8 @@ def settings(db_url, monkeypatch):
     monkeypatch.setenv("EMBED_PROVIDER", "fake")
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key-not-used")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "")  # beats a key in .env: no tracing unless a test asks
+    monkeypatch.setenv("INTENT_CLASSIFIERS", "rules")  # no Gemini calls from tests
+    monkeypatch.setenv("INTENT_ACTIVE", "rules")
     get_settings.cache_clear()
     get_engine.cache_clear()
     upgrade(db_url)

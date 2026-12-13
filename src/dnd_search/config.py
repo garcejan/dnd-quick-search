@@ -92,6 +92,12 @@ class Settings(BaseSettings):
     answer_cache_ttl_days: int = 7
     query_log_retention_days: int = 90
 
+    # Query classifiers ("System 1", PLAN.md §14): logged next to every question, never in its way.
+    intent_classifiers: str = "rules,llm_lite"  # comma-separated; empty turns classification off
+    intent_active: str = "llm_lite"  # the one `dnd stats intents` reports; the others run in shadow mode
+    intent_llm_model: str = "google_genai:gemini-3.5-flash-lite"
+    intent_llm_timeout_s: float = 10.0  # the Gemini API refuses deadlines under 10 s
+
     # Langfuse tracing (observability.py): on when both keys are set, a no-op otherwise.
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

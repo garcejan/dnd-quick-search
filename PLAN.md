@@ -630,7 +630,7 @@ The scraping itself stays in the K8s `CronJob`, not in GitHub Actions: the datab
 | **M5** ✅ | Docker | The image builds and the full stack runs via compose: migrate → import snapshot → log in → ask. CI builds and Trivy-scans the image on every PR |
 | **M6** ✅ | Langfuse | Traces show up in Langfuse with retrieval and generation spans. The app works the same with keys unset |
 | **M7** | Kubernetes (Azure AKS) | Bicep provisions the Azure resources (§11.1). The `azure` overlay deploys to AKS. The CronJob runs once successfully and exports the snapshot to Blob. Gateway is public over HTTPS, the password page protects the app, and SSE streaming works through it. **`deploy.yml` deploys automatically on merge to `main` after your approval**, with migrations, smoke test and rollback; `infra.yml`, `eval.yml` and `snapshot.yml` run (§11.2) |
-| **M8** | System 1 intent logging | Classifiers A (rules) + B (flash-lite) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |
+| **M8** ✅ | System 1 intent logging | Classifiers A (rules) + B (flash-lite) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |
 | **M9** | Trained classifier + routing | Classifier C trained on synthetic + logged queries, compared in shadow mode. Optional soft category boost in retrieval and an `out_of_scope` short-circuit, kept only if the retrieval eval does not drop |
 | later | Quality | reranker, the 2024 rules wiki as a second `source`, a UI, fine-tuned encoder (classifier D) |
 
@@ -659,6 +659,20 @@ The **"quick RAG"** you asked for first is **M0–M4**, with the simple UI in **
 ---
 
 ## 14. Future: a "System 1" query classifier
+
+> **Status (M8, built 2026-12-13):** classifiers A (`intent/rules.py`) and B (`intent/llm.py`) run in the
+> background for every web question (`intent/registry.py`); labels go to `query_classifications` (migration
+> 0004) and to the Langfuse trace (`intent-<name>` spans, `intent:<label>` tag on the active one).
+> Differences from the plan below:
+> - B uses `gemini-3.5-flash-lite`: `gemini-2.5-flash-lite` is no longer offered to new API users. The API
+>   refuses deadlines under 10 s, and the free tier allows 15 requests/min for the model.
+> - Phase 1 does not wait at all (no 300 ms budget): results are saved whenever they finish, after the
+>   query_log row exists. The budget only matters for routing (phase 2).
+> - Intent eval on 147 hand-labeled questions: rules 0.93 accuracy / 0.92 macro-F1 (<1 ms), LLM 0.99 / 0.99
+>   (p50 603 ms, ~560 + 40 tokens). Both optimistic (rules keywords tuned on the set; some prompt examples
+>   resemble it). B is active, A runs in shadow mode.
+> - Not built yet: classifiers C and D, `dnd intent gen-synthetic` / `train`, a backfill command, the
+>   daily roll-up table. Those belong to M9.
 
 **Goal:** before (or next to) retrieval, a fast, cheap "System 1" model decides what kind of question it is. "System 1" means the fast, intuitive kind of thinking, as opposed to the slow, deliberate "System 2" of the main RAG LLM. **First job: logging.** It should show which types of questions people ask most. **Second job, optional and later:** help retrieval and routing.
 

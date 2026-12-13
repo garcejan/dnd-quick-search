@@ -129,6 +129,7 @@ class AskTrace:
         self.session_id = session_id
         self._span: Any | None = None
         self.active = False  # True once a root span exists; stays True after end() (query_log.trace_id)
+        self._root_id: str | None = None
         client = get_client()
         if client is None:
             return
@@ -148,6 +149,7 @@ class AskTrace:
         except Exception:
             log.exception("could not start the Langfuse trace")
         self.active = self._span is not None
+        self._root_id = self._span.id if self._span is not None else None
 
     def callbacks(self) -> list[BaseCallbackHandler]:
         if self._span is None:
@@ -171,3 +173,35 @@ class AskTrace:
             log.exception("could not end the Langfuse trace")
         finally:
             self._span = None
+
+    def record_intent(self, result: Any) -> None:
+        """Add a query classifier's label to the trace (it may arrive after the trace's root span ended).
+
+        Each classifier becomes a child span `intent-<name>`; the active one also tags the trace
+        (`intent:spell`), so Langfuse can filter and count questions by category.
+        """
+        client = get_client()
+        if client is None or self._root_id is None:
+            return
+        try:
+            from langfuse import propagate_attributes
+
+            intent = result.intent.model_dump() if result.intent is not None else None
+            tags = [f"intent:{result.primary}"] if result.is_active else None
+            with propagate_attributes(tags=tags, session_id=self.session_id):
+                span = client.start_observation(
+                    trace_context={"trace_id": self.trace_id, "parent_span_id": self._root_id},
+                    name=f"intent-{result.classifier}",
+                    as_type="span",
+                    output=intent,
+                    metadata={
+                        "classifier_version": result.version,
+                        "active": result.is_active,
+                        "latency_ms": result.latency_ms,
+                    },
+                    level="ERROR" if result.error else None,
+                    status_message=result.error,
+                )
+            span.end()
+        except Exception:
+            log.exception("could not add the intent to the Langfuse trace")
