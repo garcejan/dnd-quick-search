@@ -113,13 +113,14 @@ class QAService:
             filters=_filters_json(filters, k),
             version=PROMPT_VERSION,
         )
-        intents = self.intents.start(question) if self.intents else []
+        intents = self.intents.start(question, trace) if self.intents else []
         try:
             prep = self._prepare(query_id, trace, question, filters, k)
             prep.intents = intents
             return prep
         except Exception as exc:
             trace.end(error=f"search failed: {type(exc).__name__}")
+            trace.close_intents()
             raise
 
     def _prepare(
@@ -183,6 +184,8 @@ class QAService:
                 },
                 error=error,
             )
+            if not (logged and self.intents and prep.intents):
+                prep.trace.close_intents()  # no labels will be recorded for this question
         if logged and self.intents and prep.intents:
             self.intents.record(prep.query_id, prep.intents, on_result=prep.trace.record_intent)
         return cited

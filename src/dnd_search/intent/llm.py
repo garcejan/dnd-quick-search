@@ -12,6 +12,7 @@ from typing import Any
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableConfig
 
 from dnd_search.config import Settings
 from dnd_search.intent.schema import LABEL_HELP, ClassifierResult, QueryIntent
@@ -58,6 +59,7 @@ def build_intent_llm(settings: Settings) -> BaseChatModel:
 
 class LLMClassifier:
     name = "llm_lite"
+    traced = True  # IntentRunner passes a Langfuse callback config to run()
 
     def __init__(self, llm: BaseChatModel, model_name: str):
         self.version = f"{model_name.split(':')[-1]}@p{PROMPT_HASH}"
@@ -67,13 +69,13 @@ class LLMClassifier:
     def from_settings(cls, settings: Settings) -> LLMClassifier:
         return cls(build_intent_llm(settings), settings.intent_llm_model)
 
-    def run(self, question: str) -> ClassifierResult:
+    def run(self, question: str, config: RunnableConfig | None = None) -> ClassifierResult:
         start = time.perf_counter()
         intent: QueryIntent | None = None
         error: str | None = None
         usage: dict[str, int] = {}
         try:
-            out: dict[str, Any] = self._chain.invoke({"question": question[:1000]})  # type: ignore[assignment]
+            out: dict[str, Any] = self._chain.invoke({"question": question[:1000]}, config=config)  # type: ignore[assignment]
             raw = out.get("raw")
             meta = getattr(raw, "usage_metadata", None) or {}
             usage = {k: int(meta[k]) for k in ("input_tokens", "output_tokens") if k in meta}

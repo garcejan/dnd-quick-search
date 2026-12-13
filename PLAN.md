@@ -462,7 +462,15 @@ The URL is public and the app uses **Gemini**, so every answer costs money. A sh
 - Cached and limited answers produce a trace without a generation; failures set level `ERROR` with a short
   status message. 👍/👎 → `create_score("user_feedback", ±1, trace_id=...)`.
 - Cost: the generation carries the model name (`gemini-2.5-flash`) and token usage; Langfuse prices it from its
-  model table.
+  model table. The intent classifier's own LLM call (`gemini-3.5-flash-lite`) is a generation too, under its
+  `intent-llm_lite` span (`classify-intent`): `IntentRunner.start(question, trace)` opens each `intent-<name>`
+  span when the classifier starts, and the active one's `intent:<label>` tag is set on that span when the label
+  arrives (the SDK only sets tags at span creation, so this writes the `langfuse.trace.tags` attribute).
+- Audited 2026-12-13 with the Langfuse agent skill against langfuse.com/docs/observability/best-practices on a
+  live trace: hierarchy, types (retriever, generation), names, root I/O, session, environment, version, tags and
+  cost all present. Known leftovers: the classifier's structured-output chain adds ~9 LangChain-internal chain
+  observations, the query embedding is not traced as an `embedding` observation, and Gemini thinking is not
+  captured.
 - Flushed on API shutdown (FastAPI lifespan) and after `dnd ask`.
 - Tested against a local HTTP stand-in for the Langfuse API that decodes the OTLP spans (`tests/test_tracing.py`):
   trace tree, ids, session, outcome metadata, cached path, error path, feedback score. No account or network

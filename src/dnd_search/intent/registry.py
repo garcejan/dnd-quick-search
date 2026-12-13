@@ -63,18 +63,24 @@ class IntentRunner:
     def from_settings(cls, settings: Settings, engine: Engine) -> IntentRunner:
         return cls(build_classifiers(settings, engine), settings.intent_active, engine)
 
-    def start(self, question: str) -> list[Future[ClassifierResult]]:
+    def start(self, question: str, trace=None) -> list[Future[ClassifierResult]]:
+        """Submit every classifier. With an `observability.AskTrace`, each gets its own span in the trace, and an
+        LLM classifier (`traced = True`) runs its chain under it, so its generation's tokens and cost are traced."""
         futures = []
         for clf in self.classifiers:
+            config = trace.start_intent(clf.name, question) if trace is not None else None
             try:
-                futures.append(self._pool.submit(self._run, clf, question))
+                futures.append(self._pool.submit(self._run, clf, question, config))
             except RuntimeError:  # pool shut down (process exiting)
                 break
         return futures
 
-    def _run(self, clf: Classifier, question: str) -> ClassifierResult:
+    def _run(self, clf: Classifier, question: str, config=None) -> ClassifierResult:
         try:
-            result = clf.run(question)
+            if config is not None and getattr(clf, "traced", False):
+                result = clf.run(question, config=config)  # type: ignore[call-arg]
+            else:
+                result = clf.run(question)
         except Exception as exc:  # run() should not raise, but a bug must not lose the row
             result = ClassifierResult(clf.name, clf.version, None, 0, f"{type(exc).__name__}: {exc}"[:300])
         result.is_active = clf.name == self.active

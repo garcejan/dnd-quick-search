@@ -10,13 +10,19 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from langchain_core.messages import AIMessage
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from sqlalchemy import text
 
 from dnd_search import observability
 from dnd_search.config import get_settings
 from dnd_search.db.session import get_engine
+from dnd_search.intent.llm import LLMClassifier
+from dnd_search.intent.registry import IntentRunner
+from dnd_search.intent.rules import RulesClassifier
+from dnd_search.intent.schema import QueryIntent
 from tests.test_api import ANSWER, login, make_client, stream_events
+from tests.test_intent import fake_llm
 from tests.test_pipeline_db import ingested  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.db
@@ -187,3 +193,26 @@ def test_failed_generation_marks_the_trace_as_error(langfuse):
     root = next(s for s in _spans(langfuse) if s["name"] == "dnd-ask")
     assert root["attrs"]["langfuse.observation.level"] == "ERROR"
     assert root["attrs"]["langfuse.observation.status_message"] == "generation failed: RuntimeError"
+
+
+def test_llm_classifier_runs_under_its_intent_span(langfuse):
+    def output(_):
+        raw = AIMessage(content="", usage_metadata={"input_tokens": 5, "output_tokens": 3, "total_tokens": 8})
+        return {"raw": raw, "parsed": QueryIntent(primary="spell", confidence=1), "parsing_error": None}
+
+    client, _ = _client(None)
+    engine = get_engine()
+    client.app.state.intents = IntentRunner(
+        [RulesClassifier(engine), LLMClassifier(fake_llm(output), "m")], active="llm_lite", engine=engine
+    )
+    client.post("/ask", json={"question": "How much damage does Fireball do?"})
+    spans = _spans(langfuse, client)
+
+    root = next(s for s in spans if s["name"] == "dnd-ask")
+    intent = next(s for s in spans if s["name"] == "intent-llm_lite")
+    assert intent["parent"] == root["id"]
+    run = next(s for s in spans if s["name"] == "classify-intent")
+    assert run["parent"] == intent["id"], "the classifier's LangChain run (and its generation) nests under its span"
+    tags = [v.string_value for v in intent["attrs"]["langfuse.trace.tags"].values]
+    assert tags == ["intent:spell"], "the active classifier still tags the trace, set when its label arrives"
+    assert "langfuse.trace.tags" not in next(s for s in spans if s["name"] == "intent-rules")["attrs"]

@@ -612,8 +612,10 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 
   Traces carry the login session id (Langfuse groups a user's questions into a session), the environment
   (`ENV`) and the prompt version, so answers can be compared across prompt changes. Cached and limited answers
-  are traced too, without a generation. A failed answer marks the trace `ERROR`. Each classifier's label is
-  an `intent-<name>` span, and the active one tags the trace (`intent:spell`) for filtering in Langfuse. 👍/👎 become a
+  are traced too, without a generation. A failed answer marks the trace `ERROR`. Each classifier is an
+  `intent-<name>` span, opened with the question and closed with its label; the LLM classifier's generation
+  (model, tokens, cost) nests under it as `classify-intent`, and the active one tags the trace (`intent:spell`)
+  for filtering in Langfuse. 👍/👎 become a
   `user_feedback` score (1 / −1) on the trace. `LANGFUSE_SAMPLE_RATE` traces only a share of questions.
   Question text goes to Langfuse, so use Langfuse's EU region or self-host it if that matters. Tracing failures
   never break answering, and without keys it is a no-op.
@@ -718,7 +720,7 @@ uv run mypy
 uv run python eval/run_eval.py --show-misses
 ```
 
-- **99 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
+- **100 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
   spell, a class, a subclass, a lineage with tabs, an item, a feat, a background, a list page), and the
   pipeline and API tests use fake embeddings and a fake LLM.
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
