@@ -1,16 +1,19 @@
-"""Query classifiers ("System 1", PLAN.md §14): the rules classifier, the LLM classifier's plumbing, and the
-runner that saves their labels next to each question without slowing it down."""
+"""Query classifiers ("System 1", PLAN.md §14): the rules classifier, the decision-model classifier's plumbing
+(Cloudflare Clef / Jev, over a mocked HTTP transport), and the runner that saves their labels next to each
+question without slowing it down."""
 
+import json
+
+import httpx
 import pytest
-from langchain_core.messages import AIMessage
-from langchain_core.runnables import RunnableLambda
 from sqlalchemy import text
 
 from dnd_search.db.session import get_engine
-from dnd_search.intent.llm import LLMClassifier
+from dnd_search.intent.budget import DailyBudget
 from dnd_search.intent.registry import IntentRunner
 from dnd_search.intent.rules import RulesClassifier, TitleIndex, singular, title_keys
 from dnd_search.intent.schema import LABELS, ClassifierResult, QueryIntent
+from dnd_search.intent.system_one import SystemOneClassifier
 from tests.test_api import login, make_client
 from tests.test_pipeline_db import ingested  # noqa: F401  (fixture)
 
@@ -83,39 +86,160 @@ def test_title_keys_and_plurals():
     assert singular("tieflings") == "tiefling" and singular("abilities") == "ability" and singular("class") == "class"
 
 
-def fake_llm(output):
-    """Stands in for `chat_model.with_structured_output(..., include_raw=True)`."""
+def system_one(
+    responder,
+    name="clef",
+    url="https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clef-flash",
+    budget=None,
+    provider="cloudflare-workers-ai",
+):
+    """A decision-model classifier whose HTTP calls go to `responder(request) -> httpx.Response`."""
+    client = httpx.Client(transport=httpx.MockTransport(responder))
+    return SystemOneClassifier(
+        name,
+        url,
+        "token",
+        "clef-flash",
+        entities=lambda q: [("Wizard", "class"), ("Fireball", "spell"), ("Fireball", "item")],
+        client=client,
+        budget=budget,
+        provider=provider,
+    )
 
-    class Fake:
-        def with_structured_output(self, schema, include_raw):
-            assert schema is QueryIntent and include_raw
-            return RunnableLambda(output)
 
-    return Fake()
+def choice_answer(choice, probabilities, confidence=0.9):
+    return {
+        "model": "clef-flash",
+        "answers": {
+            "topic": {"type": "choice", "choice": choice, "probabilities": probabilities, "confidence": confidence}
+        },
+        "usage": {"input_tokens": 240, "output_tokens": 12},
+    }
 
 
-def test_llm_classifier_reads_structured_output_and_usage():
-    def output(_):
-        raw = AIMessage(content="", usage_metadata={"input_tokens": 560, "output_tokens": 30, "total_tokens": 590})
-        parsed = QueryIntent(
-            primary="spell", secondary=["spell", "class", "class"], entities=["Fireball"], confidence=1
+def test_system_one_classifier_sends_a_choice_and_reads_probabilities():
+    seen = {}
+
+    def respond(request):
+        seen["url"], seen["auth"], seen["body"] = (
+            str(request.url),
+            request.headers["authorization"],
+            json.loads(request.content),
         )
-        return {"raw": raw, "parsed": parsed, "parsing_error": None}
+        probs = {"spell": 0.62, "class": 0.31, "item": 0.05, "rules": 0.02}
+        return httpx.Response(200, json={"result": choice_answer("spell", probs), "success": True, "errors": []})
 
-    clf = LLMClassifier(fake_llm(output), "google_genai:gemini-3.5-flash-lite")
-    result = clf.run("Can a wizard cast fireball?")
+    result = system_one(respond).run("Can a Wizard cast Fireball?")
     assert result.error is None and result.primary == "spell"
-    assert result.intent.secondary == ["class"], "duplicates and the primary label are dropped"
-    assert result.usage == {"input_tokens": 560, "output_tokens": 30}
-    assert result.version.startswith("gemini-3.5-flash-lite@p")
+    assert result.intent.secondary == ["class"], "other labels at or above SECONDARY_MIN, most likely first"
+    assert result.intent.entities == ["Wizard", "Fireball"], "entities come from the local title index, deduplicated"
+    assert result.intent.confidence == 0.9 and result.usage == {"input_tokens": 240, "output_tokens": 12}
+    assert result.version.startswith("clef-flash@s")
+
+    assert seen["url"].endswith("/ai/run/@cf/cloudflare/clef-flash") and seen["auth"] == "Bearer token"
+    body = seen["body"]
+    assert body["model"] == "clef-flash"
+    assert body["state"] == {
+        "question": "Can a Wizard cast Fireball?",
+        "pages_named_in_question": [
+            {"title": "Wizard", "category": "class"},
+            {"title": "Fireball", "category": "spell"},
+            {"title": "Fireball", "category": "item"},
+        ],
+    }, "the title index's matches go along as hints"
+    question = body["questions"]["topic"]
+    assert question["type"] == "choice" and list(question["criteria"]) == list(LABELS)
 
 
-def test_llm_classifier_failure_is_unknown_not_an_exception():
-    def output(_):
-        raise TimeoutError("deadline exceeded")
+def test_system_one_classifier_reads_an_unwrapped_jev_response():
+    respond = lambda request: httpx.Response(200, json=choice_answer("rules", {"rules": 1.0}, confidence=None))  # noqa: E731
+    result = system_one(respond, "jev", "https://api.typesafe.ai/v1/systemone", provider="typesafe").run(
+        "how does grappling work"
+    )
+    assert result.primary == "rules" and result.intent.confidence == 1.0 and result.intent.secondary == []
 
-    result = LLMClassifier(fake_llm(output), "m").run("anything")
-    assert result.intent is None and result.primary == "unknown" and "TimeoutError" in result.error
+
+@pytest.mark.parametrize(
+    ("respond", "error"),
+    [
+        (lambda request: httpx.Response(429, json={"errors": [{"message": "rate limited"}]}), "HTTP 429"),
+        (lambda request: httpx.Response(200, json=choice_answer("poetry", {"poetry": 1.0})), "unexpected choice"),
+        (lambda request: (_ for _ in ()).throw(httpx.ConnectTimeout("timed out")), "ConnectTimeout"),
+    ],
+)
+def test_system_one_failure_is_unknown_not_an_exception(respond, error):
+    result = system_one(respond).run("anything")
+    assert result.intent is None and result.primary == "unknown" and error in result.error
+
+
+def test_price_in_neurons_and_dollars():
+    clef = system_one(lambda request: None)
+    neurons, usd = clef.price(1_000_000)
+    assert neurons == 3455 and usd == pytest.approx(0.038, abs=1e-3), "clef-flash list price"
+    jev = system_one(lambda request: None, "jev", provider="typesafe")
+    assert jev.price(1_000_000) == (None, pytest.approx(0.042))
+
+
+def test_budget_counts_calls_and_stops_them_for_the_day(settings):
+    budget = DailyBudget(get_engine(), limit=30)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json=choice_answer("spell", {"spell": 1.0}))  # 240 tokens ≈ 0.83 neurons
+
+    clef = system_one(respond, budget=budget)
+    assert clef.run("Fireball damage?").primary == "spell"
+    today = budget.usage()
+    assert (today.calls, today.input_tokens, round(today.neurons, 2)) == (1, 240, 0.83)
+
+    budget.add(0, 30)  # the rest of the day's budget goes elsewhere
+    result = clef.run("Fireball damage?")
+    assert result.skipped and result.primary == "unknown" and "00:00 UTC" in result.error
+    assert len(calls) == 1, "no call once the budget is used up"
+    assert budget.usage().skipped == 1
+
+
+def test_budget_of_zero_turns_clef_off(settings):
+    clef = system_one(lambda request: pytest.fail("must not be called"), budget=DailyBudget(get_engine(), limit=0))
+    assert clef.run("anything").skipped
+
+
+def test_cloudflare_free_allocation_used_up_stops_calls_until_tomorrow(settings):
+    budget = DailyBudget(get_engine(), limit=9000)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        body = {
+            "success": False,
+            "errors": [{"code": 3036, "message": "You have used up your daily free allocation of 10,000 neurons."}],
+        }
+        return httpx.Response(429, json=body)
+
+    clef = system_one(respond, budget=budget)
+    first = clef.run("anything")
+    assert first.primary == "unknown" and "HTTP 429" in first.error and not first.skipped
+    assert budget.usage().exhausted_at is not None, "other usage on the account counts too: trust Cloudflare"
+    assert clef.run("anything").skipped and len(calls) == 1
+
+
+def test_intent_usage_command(settings):
+    from typer.testing import CliRunner
+
+    from dnd_search.cli import app
+
+    DailyBudget(get_engine(), limit=9000).add(776, 16.9)
+    out = CliRunner().invoke(app, ["intent", "usage"])
+    assert out.exit_code == 0, out.output
+    assert "daily budget 9,000" in out.output and "776" in out.output and "17" in out.output
+
+
+def test_clef_without_credentials_is_skipped_and_rules_becomes_active(settings):
+    settings = settings.model_copy(update={"intent_classifiers": "rules,clef", "intent_active": "clef"})
+    runner = IntentRunner.from_settings(settings, get_engine())
+    assert [c.name for c in runner.classifiers] == ["rules"] and runner.active == "rules"
+    runner.shutdown()
 
 
 class Broken:

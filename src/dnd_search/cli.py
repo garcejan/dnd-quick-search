@@ -227,6 +227,34 @@ def intent_classify(
         typer.echo(f"{clf.name:<9} {r.latency_ms:>5} ms  {i.primary}{extra}  conf={i.confidence:.2f}  {i.entities}")
 
 
+@intent_app.command("usage")
+def intent_usage(days: Annotated[int, typer.Option(help="How many UTC days to show.")] = 7) -> None:
+    """Workers AI neurons used by Clef per UTC day, against INTENT_CLEF_DAILY_NEURONS (the stopper)."""
+    from sqlalchemy import text
+
+    from dnd_search.db.session import get_engine
+    from dnd_search.intent.budget import CLOUDFLARE
+
+    limit = get_settings().intent_clef_daily_neurons
+    with get_engine().connect() as conn:
+        rows = conn.execute(
+            text(
+                """SELECT day, calls, input_tokens, neurons, skipped, exhausted_at FROM inference_usage
+                   WHERE provider = :p AND day > (now() AT TIME ZONE 'utc')::date - :days ORDER BY day DESC"""
+            ),
+            {"p": CLOUDFLARE, "days": days},
+        ).all()
+    typer.echo(f"Cloudflare Workers AI (Clef), daily budget {limit:,.0f} of the free 10,000 neurons; resets 00:00 UTC")
+    if not rows:
+        typer.echo("no calls counted yet")
+        return
+    typer.echo(f"{'day (UTC)':<11} {'calls':>6} {'tokens':>9} {'neurons':>9} {'budget':>7} {'skipped':>8}")
+    for day, calls, tokens, neurons, skipped, exhausted in rows:
+        share = f"{neurons / limit:.0%}" if limit else "-"
+        note = "  Cloudflare: free allocation used up" if exhausted else ""
+        typer.echo(f"{day!s:<11} {calls:>6} {tokens:>9,} {neurons:>9,.0f} {share:>7} {skipped:>8}{note}")
+
+
 def _interval(since: str) -> str:
     unit = {"d": "days", "h": "hours", "w": "weeks"}.get(since[-1:])
     if unit is None or not since[:-1].isdigit():

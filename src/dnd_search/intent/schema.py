@@ -69,7 +69,8 @@ class ClassifierResult:
     latency_ms: int
     error: str | None = None
     is_active: bool = False
-    usage: dict[str, int] = field(default_factory=dict)  # LLM tokens, for the eval's cost estimate
+    usage: dict[str, int] = field(default_factory=dict)  # model tokens, for the eval's cost estimate
+    skipped: bool = False  # the model was not called on purpose (e.g. daily budget used up); `error` says why
 
     @property
     def primary(self) -> str:

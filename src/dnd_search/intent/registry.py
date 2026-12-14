@@ -32,17 +32,23 @@ class Classifier(Protocol):
 
 def build_classifiers(settings: Settings, engine: Engine) -> list[Classifier]:
     """The classifiers named in INTENT_CLASSIFIERS. One that cannot start is skipped with a warning."""
+    from dnd_search.intent.budget import DailyBudget
+    from dnd_search.intent.rules import RulesClassifier
+    from dnd_search.intent.system_one import SystemOneClassifier
+
+    rules = RulesClassifier(engine)  # its title index also finds the names a decision model gets as hints
+    entities = rules.entities
+
     classifiers: list[Classifier] = []
     for name in [n.strip() for n in settings.intent_classifiers.split(",") if n.strip()]:
         try:
             if name == "rules":
-                from dnd_search.intent.rules import RulesClassifier
-
-                classifiers.append(RulesClassifier(engine))
-            elif name == "llm_lite":
-                from dnd_search.intent.llm import LLMClassifier
-
-                classifiers.append(LLMClassifier.from_settings(settings))
+                classifiers.append(rules)
+            elif name == "clef":
+                budget = DailyBudget(engine, settings.intent_clef_daily_neurons)
+                classifiers.append(SystemOneClassifier.clef(settings, entities, budget))
+            elif name == "jev":
+                classifiers.append(SystemOneClassifier.jev(settings, entities))
             else:
                 log.warning("unknown classifier %r in INTENT_CLASSIFIERS; skipped", name)
         except Exception:
@@ -61,24 +67,31 @@ class IntentRunner:
 
     @classmethod
     def from_settings(cls, settings: Settings, engine: Engine) -> IntentRunner:
-        return cls(build_classifiers(settings, engine), settings.intent_active, engine)
+        classifiers = build_classifiers(settings, engine)
+        active = settings.intent_active
+        names = [c.name for c in classifiers]
+        if classifiers and active not in names:
+            log.warning("active classifier %r did not start; using %r", active, names[0])
+            active = names[0]
+        return cls(classifiers, active, engine)
 
     def start(self, question: str, trace=None) -> list[Future[ClassifierResult]]:
-        """Submit every classifier. With an `observability.AskTrace`, each gets its own span in the trace, and an
-        LLM classifier (`traced = True`) runs its chain under it, so its generation's tokens and cost are traced."""
+        """Submit every classifier. With an `observability.AskTrace`, each gets its own span in the trace, opened
+        now so its timing is real and ended by `record`'s on_result once the label is ready. A classifier that
+        calls a model (`traced = True`) gets that span as `trace_parent` and records the call as a generation."""
         futures = []
         for clf in self.classifiers:
-            config = trace.start_intent(clf.name, question) if trace is not None else None
+            parent = trace.start_intent(clf.name, question) if trace is not None else None
             try:
-                futures.append(self._pool.submit(self._run, clf, question, config))
+                futures.append(self._pool.submit(self._run, clf, question, parent))
             except RuntimeError:  # pool shut down (process exiting)
                 break
         return futures
 
-    def _run(self, clf: Classifier, question: str, config=None) -> ClassifierResult:
+    def _run(self, clf: Classifier, question: str, parent=None) -> ClassifierResult:
         try:
-            if config is not None and getattr(clf, "traced", False):
-                result = clf.run(question, config=config)  # type: ignore[call-arg]
+            if parent is not None and getattr(clf, "traced", False):
+                result = clf.run(question, trace_parent=parent)  # type: ignore[call-arg]
             else:
                 result = clf.run(question)
         except Exception as exc:  # run() should not raise, but a bug must not lose the row

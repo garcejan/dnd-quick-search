@@ -28,7 +28,7 @@ password, with rate limits and a daily cost cap.
 | **Retrieval quality** | hybrid **hit@5 0.95, MRR 0.87** on a 42-question golden set (vs. 0.79 / 0.66 for full-text alone) |
 | **Running cost** | indexing and search: $0 (local embeddings); one Gemini call per new question, capped per day |
 | **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · uv · GitHub Actions |
-| **Quality gates** | 99 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
+| **Quality gates** | 110 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
 
 The code is under the [MIT License](LICENSE). Wiki content is licensed under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Every chunk
@@ -363,7 +363,7 @@ erDiagram
     query_classifications {
         bigserial id PK
         uuid query_id FK
-        text classifier "rules, llm_lite"
+        text classifier "rules, clef, jev"
         text classifier_version
         boolean is_active "routing vs. shadow"
         text primary_category
@@ -374,6 +374,15 @@ erDiagram
         uuid query_id PK, FK
         text primary_category "human or teacher label"
         text labeled_by
+    }
+
+    inference_usage {
+        date day PK "UTC"
+        text provider PK "cloudflare-workers-ai"
+        int calls
+        bigint input_tokens
+        float neurons "vs. INTENT_CLEF_DAILY_NEURONS"
+        timestamptz exhausted_at "Cloudflare said: used up"
     }
 ```
 
@@ -521,22 +530,32 @@ uv run python eval/run_eval.py --show-misses
 
 **Query classifiers** ("System 1", M8). Every question is also labeled with what it is about (spell, class,
 subclass, lineage, feat, background, item, rules, character creation, lore, other, out of scope) by two
-classifiers that run next to the search and never delay the answer. `eval/intent_golden.jsonl` holds 147
+classifiers that run next to the search and never delay the answer. Neither is an LLM: the second is a
+**decision model** ("System One"), which reads the question once and returns a probability for each label,
+with no text generation. `eval/intent_golden.jsonl` holds 147
 hand-labeled questions, 8–16 per label, including injection attempts and other games:
 
 | Classifier | Accuracy | Macro-F1 | p50 / p95 latency | Cost |
 |---|---|---|---|---|
 | `rules`: page-title lookup + keyword lists | 0.93 | 0.92 | < 1 ms | free |
-| **`llm_lite`**: `gemini-3.5-flash-lite`, structured output, few-shot | **0.99** | **0.99** | 603 / 1,174 ms | ~560 in + 40 out tokens per question |
+| **`clef`** (default): Cloudflare Workers AI `@cf/cloudflare/clef-2`, one `choice` over the 12 labels | **0.99** | **0.99** | 181 / 343 ms | ~740 input tokens ≈ 16 neurons: ~600 questions/day on the free 10k neurons |
+| `clef` with `INTENT_CLEF_MODEL=clef-flash` (9B) | 0.95 | 0.95 | 119 / 351 ms | ≈ 2.5 neurons: ~3,900 questions/day free |
+| `clef-flash` without the title hints | 0.84 | 0.83 | 118 / 347 ms | |
+| `jev` (optional): TypeSafe AI's Jev, same API shape | not run | | | $0.042 per 1M input tokens, no free tier |
 
-Both numbers are optimistic: the rules keyword lists were tuned while looking at this set, and a few of the
-LLM prompt's examples resemble questions in it. The honest test is real logged questions, labeled over time in
-`query_labels`. The LLM is the active classifier; the rules one runs in shadow mode, so `dnd stats intents`
-shows how often they agree. On the Gemini free tier the small model allows 15 requests a minute; questions
-beyond that are logged as `unknown`.
+All numbers are optimistic: the rules keyword lists and the Clef option descriptions were written while looking
+at this set's misses. The honest test is real logged questions, labeled over time in `query_labels`. Before the
+call, the rules classifier's title index finds the page names in the question; they go to Clef with their
+categories as hints ("extract, then decide"), which is what lifted clef-flash from 0.84 to 0.95 (named
+subclasses and feats were being labeled as their class). `clef` is the active classifier; the rules one runs
+in shadow mode, so `dnd stats intents` shows how often they agree. A decision model only picks labels, so the
+entities (`Fireball`, `Wizard`) also come from that title index. `clef` needs
+`CLOUDFLARE_ACCOUNT_ID` and a `CLOUDFLARE_API_TOKEN` with Workers AI Read + Edit; without them only
+`rules` runs (and becomes the active one). Workers AI allows 500 requests a minute for these models.
 
 ```bash
-uv run python eval/run_intent_eval.py --show-misses   # paced to the free tier: ~11 minutes for the LLM
+uv run python eval/run_intent_eval.py --show-misses   # rules + clef
+uv run python eval/run_intent_eval.py -c clef -c jev --usd-in 0.038   # compare the two decision models
 ```
 
 ## 6. Answer generation and guardrails
@@ -568,6 +587,7 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 | Daily answer cap | 500 written answers (all users) | Over the cap, the app returns the matching pages with a note instead of an LLM answer |
 | Per-IP limits | 10 questions/min, 100/day; search 60/min | Stops a single client from burning the budget |
 | Output limit | 800 tokens | Bounds the cost of each answer |
+| Clef neuron budget | 9,000 neurons per UTC day | Query classification stops calling Cloudflare before the free 10,000 are gone; the question is still answered. `dnd intent usage` shows the count. Setup and Cloudflare-side limits: [docs/cloudflare-workers-ai.md](docs/cloudflare-workers-ai.md) |
 
 ### Security
 - **Access:** one shared password (argon2id hash), no user accounts. After login: a signed, HttpOnly,
@@ -606,6 +626,10 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 
   ```
   dnd-ask         question + filters → answer; metadata: cached, limited, llm_used, cited, latency
+  ├─ intent-rules   question → label (<1 ms)
+  ├─ intent-clef    question → label
+  │  └─ clef-decision  Clef generation: request → every label's probability; input tokens, cost,
+  │                    neurons, neurons used today vs. the daily budget (~200 ms)
   ├─ dnd-retrieve   query → ranked chunks with scores (~200 ms)
   └─ dnd-generate   prompt → ChatGoogleGenerativeAI generation: model, input/output tokens → cost (~1 s)
   ```
@@ -613,9 +637,10 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
   Traces carry the login session id (Langfuse groups a user's questions into a session), the environment
   (`ENV`) and the prompt version, so answers can be compared across prompt changes. Cached and limited answers
   are traced too, without a generation. A failed answer marks the trace `ERROR`. Each classifier is an
-  `intent-<name>` span, opened with the question and closed with its label; the LLM classifier's generation
-  (model, tokens, cost) nests under it as `classify-intent`, and the active one tags the trace (`intent:spell`)
-  for filtering in Langfuse. 👍/👎 become a
+  `intent-<name>` span, opened with the question and closed with its label; the active one tags the trace
+  (`intent:spell`) for filtering in Langfuse. The Clef call under it is a generation, so Langfuse shows its
+  latency, tokens and cost like any model call (filter by name `clef-decision`); a call skipped by the daily
+  neuron budget is a warning on the span instead. 👍/👎 become a
   `user_feedback` score (1 / −1) on the trace. `LANGFUSE_SAMPLE_RATE` traces only a share of questions.
   Question text goes to Langfuse, so use Langfuse's EU region or self-host it if that matters. Tracing failures
   never break answering, and without keys it is a no-op.
@@ -683,6 +708,7 @@ the same volume. The compose jobs embed in batches of 8 (`LOCAL_EMBED_BATCH_SIZE
 | `dnd logs purge` | Delete query logs older than `QUERY_LOG_RETENTION_DAYS` and expired cached answers |
 | `dnd intent classify "question" [-c rules]` | Show what each query classifier says about a question (nothing saved) |
 | `dnd stats intents [--since 7d]` | Category mix, most-asked things, 👎 per category, and classifier comparison |
+| `dnd intent usage [--days 7]` | Workers AI neurons Clef used per UTC day, against `INTENT_CLEF_DAILY_NEURONS` |
 
 Unearthed Arcana and homebrew content is indexed, but left out of results unless you ask for it.
 

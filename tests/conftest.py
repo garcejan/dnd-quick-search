@@ -48,7 +48,9 @@ def settings(db_url, monkeypatch):
     monkeypatch.setenv("EMBED_PROVIDER", "fake")
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key-not-used")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "")  # beats a key in .env: no tracing unless a test asks
-    monkeypatch.setenv("INTENT_CLASSIFIERS", "rules")  # no Gemini calls from tests
+    monkeypatch.setenv("INTENT_CLASSIFIERS", "rules")  # no Cloudflare / TypeSafe calls from tests
+    for name in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "TYPESAFE_API_KEY"):
+        monkeypatch.setenv(name, "")  # beats keys in .env, even if a test turns clef or jev on
     monkeypatch.setenv("INTENT_ACTIVE", "rules")
     get_settings.cache_clear()
     get_engine.cache_clear()
@@ -56,7 +58,8 @@ def settings(db_url, monkeypatch):
     with get_engine().begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE chunks, raw_pages, ingest_runs, query_log, answer_cache, fts_lexemes RESTART IDENTITY CASCADE"
+                "TRUNCATE chunks, raw_pages, ingest_runs, query_log, answer_cache, fts_lexemes, inference_usage "
+                "RESTART IDENTITY CASCADE"
             )
         )
     yield get_settings()
