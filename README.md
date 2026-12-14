@@ -20,15 +20,16 @@ It is a retrieval-augmented generation (RAG) system that runs from start to fini
 [dnd5e.wikidot.com](https://dnd5e.wikidot.com) into Postgres, a page-type-aware chunker and a local embedding
 model build the index, hybrid search (BM25-style full-text + pgvector, fused with Reciprocal Rank Fusion)
 finds the sources, and Gemini writes a cited answer. A FastAPI web app streams the answer, behind a
-password, with rate limits and a daily cost cap.
+password, with rate limits and a daily cost cap. Next to the search, every question is labeled with its topic
+by a keyword classifier and a Cloudflare Workers AI decision model (Clef), without delaying the answer.
 
 | | |
 |---|---|
 | **Corpus** | 2,553 live wiki pages → 7,424 chunks (spells, classes, subclasses, lineages, feats, items …) |
 | **Retrieval quality** | hybrid **hit@5 0.95, MRR 0.87** on a 42-question golden set (vs. 0.79 / 0.66 for full-text alone) |
 | **Running cost** | indexing and search: $0 (local embeddings); one Gemini call per new question, capped per day |
-| **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · uv · GitHub Actions |
-| **Quality gates** | 110 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
+| **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · Cloudflare Workers AI (Clef) · Langfuse · React + Vite · uv · Docker · GitHub Actions |
+| **Quality gates** | 110 tests (unit + real Postgres), ruff, mypy, Docker build + Trivy scan, CodeQL, gitleaks, dependency review on every PR |
 
 The code is under the [MIT License](LICENSE). Wiki content is licensed under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Every chunk
@@ -88,6 +89,7 @@ into a short answer.
 | Category of a page | URL slug taxonomy (`spell:fireball` → `spell`) | 100% accurate, no cost |
 | Search | SQL full-text + vector similarity, RRF fusion | Measurable with hit@k / MRR; ~no latency or cost |
 | Filtering UA / homebrew | Metadata flags in the `WHERE` clause | A hard rule, not a suggestion in a prompt |
+| Topic of a question | Page-title lookup + keywords, and Clef, a decision model that only picks one of 12 labels | Picking a label needs no text generation: faster, cheaper, and nothing to parse |
 | **Writing the answer** | **Gemini, grounded in the retrieved sources, with citations** | This is the part that needs language understanding |
 
 The one AI-heavy component that is *not* an LLM is the embedding model, and that runs locally.
@@ -100,13 +102,14 @@ The one AI-heavy component that is *not* an LLM is the embedding model, and that
 |---|---|---|
 | Language and tooling | **Python 3.15**, **uv** (lockfile, CPU-only PyTorch on Linux), ruff, mypy, pytest | One locked environment for laptop, CI and image |
 | Web and API | **FastAPI**, Uvicorn, Pydantic v2, Jinja2 | JSON API, Server-Sent Events streaming, OpenAPI docs at `/docs`, server-rendered pages |
-| Frontend | Plain HTML, CSS and JavaScript, no framework or build step | Streaming UI, citation links, 👍/👎; a strict CSP allows no third-party scripts |
-| CLI | **Typer** | `dnd db / ingest / search / ask / serve / auth / logs` |
+| Frontend | **React 19**, **Vite**, TypeScript, Tailwind CSS, Motion, React Three Fiber, react-markdown | Streaming UI, citation links, 👍/👎; built into static files the API serves, so a strict CSP allows no third-party scripts |
+| CLI | **Typer** | `dnd db / ingest / search / ask / serve / auth / logs / intent / stats` |
 | Database | **PostgreSQL 17** + **pgvector** (HNSW, cosine), `tsvector` + GIN | Raw pages, chunks, full-text and vector indexes, query log, answer cache: one store |
 | Data access | **SQLAlchemy 2**, psycopg 3, **Alembic** | ORM for ingest, hand-written SQL for search, versioned migrations |
 | Crawling and parsing | httpx, tenacity, BeautifulSoup, markdownify | Polite fetcher (1 req/s, retries with backoff), HTML → Markdown + metadata |
 | Embeddings | **sentence-transformers** + PyTorch, `BAAI/bge-base-en-v1.5` (768 dims) | Runs locally on the Apple GPU or the CPU; Gemini `gemini-embedding-001` as an option |
 | LLM and orchestration | **LangChain** (`init_chat_model`, LCEL, custom `BaseRetriever`), **Gemini 2.5 Flash** | Grounded answer with citations, token streaming; the model is a setting |
+| Query classification | Keyword rules + **Cloudflare Workers AI** `@cf/cloudflare/clef-2` (httpx) | Topic label per question, in the background; a daily neuron budget keeps it in the free tier |
 | Security | argon2-cffi, itsdangerous, custom middleware | Password hash, signed session cookie, Origin check, CSP and other headers |
 | Observability | **Langfuse** (LangChain callback), `/healthz`, `/readyz`, `query_log` | Traces when keys are set; health probes; per-question latency and feedback |
 | Local infrastructure | **Docker Compose** (`pgvector/pgvector:pg17`) | Database on `localhost:5433` |
@@ -127,10 +130,11 @@ flowchart TB
         subgraph app["dnd serve · Uvicorn, 1 process"]
             web["FastAPI routes + middleware<br/>Origin check · CSP · cookie auth<br/>rate limits in memory"]
             qa["QAService<br/>answer cache · daily cap · query log"]
+            intent["Intent classifiers<br/>rules + Clef, in the background"]
             rag["RagService · LCEL chain<br/>HybridRetriever<br/>bge-base-en-v1.5 embedder, in process"]
         end
         subgraph compose["Docker Compose"]
-            pg[("PostgreSQL 17 + pgvector<br/>raw_pages · chunks · fts_lexemes<br/>query_log · answer_cache · ingest_runs")]
+            pg[("PostgreSQL 17 + pgvector<br/>raw_pages · chunks · fts_lexemes<br/>query_log · answer_cache · ingest_runs<br/>query_classifications · inference_usage")]
         end
         snap[/"data/snapshot/<br/>pages.jsonl.gz"/]
     end
@@ -138,6 +142,7 @@ flowchart TB
     subgraph ext["External services"]
         wiki["dnd5e.wikidot.com"]
         gemini["Gemini API"]
+        cf["Cloudflare Workers AI<br/>Clef"]
         hf["Hugging Face Hub"]
         lf["Langfuse<br/>optional"]
     end
@@ -148,6 +153,9 @@ flowchart TB
     end
 
     user --> browser -- "HTTP + SSE" --> web --> qa --> rag
+    qa --> intent
+    intent -- "HTTPS" --> cf
+    intent -- "labels, neuron usage" --> pg
     user --> cli
     rag -- "hybrid search, one SQL query" --> pg
     qa --> pg
@@ -276,7 +284,7 @@ Kustomize manifests (Deployment, CronJob, migration Job) and is meant to move to
 ### 2.5 Database schema
 
 One PostgreSQL 17 database holds everything, with the `vector` (pgvector 0.8) and `pg_trgm` extensions. The
-schema is created by three Alembic migrations in
+schema is created by five Alembic migrations in
 [`src/dnd_search/db/migrations/versions/`](src/dnd_search/db/migrations/versions/), written as plain SQL.
 
 ```mermaid
@@ -386,9 +394,9 @@ erDiagram
     }
 ```
 
-Solid lines are foreign keys. Dotted lines are links kept in data, not enforced by the database. The two
-`query_*` tables at the bottom (M8) were added by a migration that only creates new tables, and deleting a
-`query_log` row (retention) deletes its labels too. Today's tables, in three groups:
+Solid lines are foreign keys. Dotted lines are links kept in data, not enforced by the database. The three
+tables at the bottom (M8) were added by migrations that only create new tables, and deleting a `query_log` row
+(retention) deletes its labels too. Today's tables, in three groups:
 
 | Group | Table | What it holds | Key points |
 |---|---|---|---|
@@ -398,6 +406,9 @@ Solid lines are foreign keys. Dotted lines are links kept in data, not enforced 
 | **App and operations** | `query_log` | One row per question | Feedback, the daily answer cap (`llm_used` today), latency and category analytics; no IP addresses; purged after 90 days |
 | | `answer_cache` | Answers keyed by a hash of the normalized question, filters, `k`, model and prompt version | 7-day TTL; emptied after every index run that changed something |
 | | `ingest_runs` | One row per crawl, index or import run | Counts and errors, for monitoring the scheduled job |
+| | `query_classifications` | One label per question per classifier | Which classifier and version, active or shadow, label and confidence; feeds `dnd stats intents` |
+| | `query_labels` | A checked label for a logged question | The ground truth for evaluating classifiers on real questions |
+| | `inference_usage` | Clef calls, tokens and neurons per UTC day | Enforces `INTENT_CLEF_DAILY_NEURONS`; `exhausted_at` stops calls for the rest of the day when Cloudflare reports the free allocation used up |
 
 **Indexes on `chunks`:** GIN on `tsv` (full-text), HNSW on `embedding` (vector), GIN on `meta`
 (`jsonb_path_ops`), B-tree on `category`, and a trigram GIN on `lower(title)`. The trigram index is meant for
@@ -730,7 +741,9 @@ The page itself (`/`, `/assets/*`) is public and holds nothing secret. Every API
 ### Configuration
 All settings live in [`src/dnd_search/config.py`](src/dnd_search/config.py) (pydantic-settings) and can be set
 in `.env` or the environment. [`.env.example`](.env.example) lists the common ones: database URL, API key,
-embedding provider, auth, rate limits, the daily cap, cache TTL, log retention and Langfuse keys. Retrieval
+embedding provider, auth, rate limits, the daily cap, cache TTL, log retention, Langfuse keys, and the query
+classifiers (`INTENT_CLASSIFIERS`, `INTENT_ACTIVE`, `INTENT_CLEF_MODEL`, `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_API_TOKEN`, `INTENT_CLEF_DAILY_NEURONS`). Retrieval
 knobs (`RETRIEVAL_K`, `RRF_K`, `W_FTS`, `W_VEC`, `TITLE_BOOST`) are settings too, so they can be tuned without a
 code change.
 
@@ -744,11 +757,13 @@ uv run pytest            # unit tests + database tests (uses a separate dnd_test
 uv run ruff check src tests && uv run ruff format src tests
 uv run mypy
 uv run python eval/run_eval.py --show-misses
+uv run python eval/run_intent_eval.py --show-misses   # needs Cloudflare credentials for clef
 ```
 
-- **100 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
+- **110 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
   spell, a class, a subclass, a lineage with tabs, an item, a feat, a background, a list page), and the
-  pipeline and API tests use fake embeddings and a fake LLM.
+  pipeline and API tests use fake embeddings and a fake LLM. The Clef classifier is tested against a mocked
+  Cloudflare endpoint.
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
   most of the logic lives in SQL. They are skipped when Postgres isn't running.
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every PR and push to `main`: lockfile
@@ -763,7 +778,7 @@ uv run python eval/run_eval.py --show-misses
 ```
 src/dnd_search/
   config.py           settings from env / .env (pydantic-settings)
-  cli.py              typer CLI: db, ingest, search, ask, serve, auth, logs
+  cli.py              typer CLI: db, ingest, search, ask, serve, auth, logs, intent, stats
   taxonomy.py         page categories from URL slugs
   scraper/            sitemap parser, polite fetcher (rate limit, retries), HTML → Markdown + metadata
   ingest/             crawl, chunk, embed (local / Gemini / fake), index, snapshot export/import
@@ -773,9 +788,11 @@ src/dnd_search/
   web/dist/           the built web UI (git-ignored; `npm --prefix frontend run build`)
   db/                 SQLAlchemy models and Alembic migrations
   observability.py    Langfuse: one trace per question, feedback scores; a no-op without keys
-  intent/             query classifiers ("System 1"): rules, small LLM, runner that logs their labels
+  intent/             query classifiers ("System 1"): rules, Clef / Jev decision models, daily neuron
+                      budget, and a runner that logs their labels
 frontend/             web UI: Vite, React, TypeScript, Tailwind CSS, Motion, React Three Fiber
-eval/                 golden questions and the retrieval eval
+eval/                 golden questions, the retrieval eval and the intent eval
+docs/                 setup notes (Cloudflare Workers AI credentials and limits)
 tests/                unit and database tests, HTML fixtures
 data/snapshot/        offline snapshot of the wiki (CC BY-SA 3.0)
 ntb/                  notebooks (LLM playground)
@@ -791,7 +808,8 @@ harness, the RAG chain, the CLI, the FastAPI app with streaming UI, auth, rate l
 query log with feedback, CI with security scanning, and one Docker image (non-root, model baked in, runs
 offline) with a compose stack and an image build, smoke test and Trivy scan in CI, and Langfuse tracing
 (one trace per question with retrieval and generation spans, token cost, session, feedback scores), and
-query classifiers that label every question in shadow mode, with an eval set and `dnd stats intents`.
+query classifiers that label every question without touching the answer (Cloudflare Clef active, keyword
+rules in shadow), with an eval set, a daily free-tier budget and `dnd stats intents`.
 
 **Next**, in order (details in [PLAN.md](PLAN.md)):
 
