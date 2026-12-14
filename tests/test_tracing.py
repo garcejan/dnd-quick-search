@@ -9,6 +9,7 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from sqlalchemy import text
@@ -16,7 +17,11 @@ from sqlalchemy import text
 from dnd_search import observability
 from dnd_search.config import get_settings
 from dnd_search.db.session import get_engine
+from dnd_search.intent.budget import DailyBudget
+from dnd_search.intent.registry import IntentRunner
+from dnd_search.intent.rules import RulesClassifier
 from tests.test_api import ANSWER, login, make_client, stream_events
+from tests.test_intent import choice_answer, system_one
 from tests.test_pipeline_db import ingested  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.db
@@ -60,7 +65,9 @@ def langfuse(ingested, monkeypatch):  # noqa: F811  (after `ingested`, which tur
     server.shutdown()
 
 
-def _spans(server) -> list[dict]:
+def _spans(server, client=None) -> list[dict]:
+    if client is not None and client.app.state.intents is not None:
+        client.app.state.intents.wait()  # classifier labels are added to the trace in the background
     observability.flush()
     spans = []
     for method, path, body in server.requests:
@@ -96,7 +103,7 @@ def test_one_trace_per_question_with_retrieval_and_generation(langfuse):
     client, _ = _client(None)
     r = client.post("/ask/stream", json={"question": "How much damage does Fireball do?"})
     done = stream_events(r)[-1][1]
-    spans = _spans(langfuse)
+    spans = _spans(langfuse, client)
 
     trace_ids = {s["trace_id"] for s in spans}
     assert trace_ids == {done["query_id"].replace("-", "")}, "one trace, keyed by the query_log id"
@@ -127,16 +134,23 @@ def test_one_trace_per_question_with_retrieval_and_generation(langfuse):
     meta = {k.removeprefix("langfuse.observation.metadata."): v for k, v in root["attrs"].items() if "metadata." in k}
     assert meta["cached"] == "false" and meta["llm_used"] == "true" and meta["cited"] == "[1]"
 
+    intent = next(s for s in spans if s["name"] == "intent-rules")
+    assert intent["parent"] == root["id"]
+    assert json.loads(intent["attrs"]["langfuse.observation.output"])["primary"] == "spell"
+    tags = [v.string_value for v in intent["attrs"]["langfuse.trace.tags"].values]
+    assert tags == ["intent:spell"], "the active classifier tags the trace"
+
 
 def test_cached_answer_is_traced_without_generation(langfuse):
     client, llm = _client(None)
     client.post("/ask", json={"question": "Fireball damage?"})
-    _spans(langfuse)  # send the first question's spans
+    _spans(langfuse, client)  # send the first question's spans
     langfuse.requests.clear()
     second = client.post("/ask", json={"question": "fireball damage?"}).json()
-    spans = _spans(langfuse)
+    spans = _spans(langfuse, client)
     assert second["cached"] and llm.calls == 1
-    assert [s["name"] for s in spans] == ["dnd-ask"], "no retrieval, no LLM"
+    assert sorted(s["name"] for s in spans) == ["dnd-ask", "intent-rules"], "no retrieval, no LLM"
+    spans = [s for s in spans if s["name"] == "dnd-ask"]
     assert spans[0]["trace_id"] == second["query_id"].replace("-", "")
     assert spans[0]["attrs"]["langfuse.observation.metadata.cached"] == "true"
 
@@ -178,3 +192,51 @@ def test_failed_generation_marks_the_trace_as_error(langfuse):
     root = next(s for s in _spans(langfuse) if s["name"] == "dnd-ask")
     assert root["attrs"]["langfuse.observation.level"] == "ERROR"
     assert root["attrs"]["langfuse.observation.status_message"] == "generation failed: RuntimeError"
+
+
+def test_decision_model_call_is_a_generation_under_its_intent_span(langfuse):
+    respond = lambda request: httpx.Response(200, json=choice_answer("spell", {"class": 0.1, "spell": 0.9}))  # noqa: E731
+    client, _ = _client(None)
+    engine = get_engine()
+    budget = DailyBudget(engine, limit=9000)
+    clef = system_one(respond, budget=budget)
+    client.app.state.intents = IntentRunner([RulesClassifier(engine), clef], active="clef", engine=engine)
+    client.post("/ask", json={"question": "How much damage does Fireball do?"})
+    spans = _spans(langfuse, client)
+
+    root = next(s for s in spans if s["name"] == "dnd-ask")
+    intent = next(s for s in spans if s["name"] == "intent-clef")
+    assert intent["parent"] == root["id"]
+    tags = [v.string_value for v in intent["attrs"]["langfuse.trace.tags"].values]
+    assert tags == ["intent:spell"], "the active classifier still tags the trace, set when its label arrives"
+    assert "langfuse.trace.tags" not in next(s for s in spans if s["name"] == "intent-rules")["attrs"]
+
+    call = next(s for s in spans if s["name"] == "clef-decision")
+    attrs = call["attrs"]
+    assert call["parent"] == intent["id"], "the model call nests under its classifier's span"
+    assert attrs["langfuse.observation.type"] == "generation"
+    assert attrs["langfuse.observation.model.name"] == "clef-flash"
+    sent = json.loads(attrs["langfuse.observation.input"])
+    assert sent["state"]["question"] == "How much damage does Fireball do?" and "criteria" in sent["questions"]["topic"]
+    output = json.loads(attrs["langfuse.observation.output"])
+    assert output["choice"] == "spell" and list(output["probabilities"]) == ["spell", "class"], "most likely first"
+    assert json.loads(attrs["langfuse.observation.usage_details"]) == {"input": 240, "output": 12}
+    cost = json.loads(attrs["langfuse.observation.cost_details"])
+    assert cost["total"] == pytest.approx(240 * 3455 / 1e6 * 0.011 / 1000)
+    assert attrs["langfuse.observation.metadata.neurons"] == "0.83"
+    assert attrs["langfuse.observation.metadata.neurons_today"] == "0.8"
+    assert attrs["langfuse.observation.metadata.daily_neuron_budget"] == "9000"
+
+
+def test_budget_skip_is_a_warning_without_a_model_call(langfuse):
+    client, _ = _client(None)
+    engine = get_engine()
+    clef = system_one(lambda request: pytest.fail("must not be called"), budget=DailyBudget(engine, limit=0))
+    client.app.state.intents = IntentRunner([clef], active="clef", engine=engine)
+    client.post("/ask", json={"question": "How much damage does Fireball do?"})
+    spans = _spans(langfuse, client)
+
+    intent = next(s for s in spans if s["name"] == "intent-clef")
+    assert intent["attrs"]["langfuse.observation.level"] == "WARNING"
+    assert "neurons are used up" in intent["attrs"]["langfuse.observation.status_message"]
+    assert not any(s["name"] == "clef-decision" for s in spans)

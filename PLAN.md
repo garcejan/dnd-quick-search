@@ -197,8 +197,8 @@ Later, every user query will also be saved with **the category each decision ("S
 CREATE TABLE query_classifications (
   id              bigserial PRIMARY KEY,
   query_id        uuid NOT NULL REFERENCES query_log(id) ON DELETE CASCADE,
-  classifier      text NOT NULL,        -- "rules", "llm_lite", "embed_lr", …
-  classifier_version text NOT NULL,     -- model name + prompt/model-file hash, e.g. "gemini-2.5-flash-lite@p3"
+  classifier      text NOT NULL,        -- "rules", "clef", "jev", "embed_lr", …
+  classifier_version text NOT NULL,     -- model name + prompt/model-file hash, e.g. "clef-flash@s1a2b3c4"
   is_active       boolean NOT NULL,     -- the one used for routing; others are shadow
   primary_category text NOT NULL,       -- same values as raw_pages.category (+ other, out_of_scope)
   secondary_categories text[] DEFAULT '{}',
@@ -462,7 +462,15 @@ The URL is public and the app uses **Gemini**, so every answer costs money. A sh
 - Cached and limited answers produce a trace without a generation; failures set level `ERROR` with a short
   status message. 👍/👎 → `create_score("user_feedback", ±1, trace_id=...)`.
 - Cost: the generation carries the model name (`gemini-2.5-flash`) and token usage; Langfuse prices it from its
-  model table.
+  model table. The intent classifiers are plain spans, not generations (a decision model generates no text; its
+  input tokens go into the span metadata): `IntentRunner.start(question, trace)` opens each `intent-<name>`
+  span when the classifier starts, and the active one's `intent:<label>` tag is set on that span when the label
+  arrives (the SDK only sets tags at span creation, so this writes the `langfuse.trace.tags` attribute).
+- Audited 2026-12-13 with the Langfuse agent skill against langfuse.com/docs/observability/best-practices on a
+  live trace: hierarchy, types (retriever, generation), names, root I/O, session, environment, version, tags and
+  cost all present. Known leftovers: the classifier's structured-output chain adds ~9 LangChain-internal chain
+  observations, the query embedding is not traced as an `embedding` observation, and Gemini thinking is not
+  captured.
 - Flushed on API shutdown (FastAPI lifespan) and after `dnd ask`.
 - Tested against a local HTTP stand-in for the Langfuse API that decodes the OTLP spans (`tests/test_tracing.py`):
   trace tree, ids, session, outcome metadata, cached path, error path, feedback score. No account or network
@@ -558,7 +566,7 @@ The app code is the same on Azure. Only the infrastructure, the `overlays/azure`
 
 **LLM provider on Azure:**
 - **Decided: keep Gemini** (outbound HTTPS from AKS; allow egress if you lock it down). `GOOGLE_API_KEY` lives in Key Vault.
-- Possible later: **Azure OpenAI**, keeping traffic and billing inside Azure. Change `init_chat_model("azure_openai:<deployment>")` plus `AzureOpenAIEmbeddings` (`langchain-openai`). The embedding dimension changes, so run a full re-index (the `embed_model` column handles that). The §14 classifier B uses a small Azure OpenAI model instead of flash-lite. Both stay config-only switches.
+- Possible later: **Azure OpenAI**, keeping traffic and billing inside Azure. Change `init_chat_model("azure_openai:<deployment>")` plus `AzureOpenAIEmbeddings` (`langchain-openai`). The embedding dimension changes, so run a full re-index (the `embed_model` column handles that). Both stay config-only switches.
 
 **Langfuse on Azure:** Langfuse Cloud (simplest), or self-host on AKS with the Helm chart: Azure Blob as its object store, and its own Postgres database (it can share the Flexible Server). ClickHouse and Redis run in the cluster or as managed services.
 
@@ -630,7 +638,7 @@ The scraping itself stays in the K8s `CronJob`, not in GitHub Actions: the datab
 | **M5** ✅ | Docker | The image builds and the full stack runs via compose: migrate → import snapshot → log in → ask. CI builds and Trivy-scans the image on every PR |
 | **M6** ✅ | Langfuse | Traces show up in Langfuse with retrieval and generation spans. The app works the same with keys unset |
 | **M7** | Kubernetes (Azure AKS) | Bicep provisions the Azure resources (§11.1). The `azure` overlay deploys to AKS. The CronJob runs once successfully and exports the snapshot to Blob. Gateway is public over HTTPS, the password page protects the app, and SSE streaming works through it. **`deploy.yml` deploys automatically on merge to `main` after your approval**, with migrations, smoke test and rollback; `infra.yml`, `eval.yml` and `snapshot.yml` run (§11.2) |
-| **M8** | System 1 intent logging | Classifiers A (rules) + B (flash-lite) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |
+| **M8** ✅ | System 1 intent logging | Classifiers A (rules) + B (Cloudflare Clef decision model) run in parallel with retrieval. An additive Alembic migration adds `query_classifications` (+ `query_labels`) (§4.1), and every query's classes are saved there and as Langfuse tags. `dnd stats intents` shows the category mix. Intent eval set exists (§14) |
 | **M9** | Trained classifier + routing | Classifier C trained on synthetic + logged queries, compared in shadow mode. Optional soft category boost in retrieval and an `out_of_scope` short-circuit, kept only if the retrieval eval does not drop |
 | later | Quality | reranker, the 2024 rules wiki as a second `source`, a UI, fine-tuned encoder (classifier D) |
 
@@ -660,6 +668,37 @@ The **"quick RAG"** you asked for first is **M0–M4**, with the simple UI in **
 
 ## 14. Future: a "System 1" query classifier
 
+> **Status (M8, built 2026-12-13):** classifiers A (`intent/rules.py`) and B (`intent/system_one.py`) run in the
+> background for every web question (`intent/registry.py`); labels go to `query_classifications` (migration
+> 0004) and to the Langfuse trace (`intent-<name>` spans, `intent:<label>` tag on the active one).
+> Differences from the plan below:
+> - B is a **decision model**, not an LLM (changed 2026-12-13, after a first version on `gemini-3.5-flash-lite`
+>   reached 0.99 on the eval set): Cloudflare Workers AI `@cf/cloudflare/clef-2`, one `choice` question over
+>   the 12 labels, each with a short description (`system_one.CRITERIA`). It returns a probability per label in
+>   one pass, with no generated text to parse. Why Clef: it is a "System One" decision model, it fits the
+>   Workers free allocation (10,000 neurons/day), and allows 500 requests/min. TypeSafe AI's Jev speaks the
+>   same `/systemone` format and is wired in as `jev`, but has no free tier, so it is off by default.
+> - `state` carries the question plus the page titles A's title index finds in it, with their categories
+>   ("extract, then decide"). Without them clef-flash scored 0.84 (named subclasses and feats went to their
+>   class); with them 0.95. Entities come from the same index; `secondary` is every other label with
+>   probability ≥ 0.2.
+> - Model choice: clef-2 0.99 (p50 181 ms, ~740 input tokens ≈ 16 neurons → ~600 questions/day free) vs.
+>   clef-flash 0.95 (p50 119 ms, ≈ 2.5 neurons → ~3,900/day). clef-2 is the default; `INTENT_CLEF_MODEL`
+>   switches.
+> - Free-tier stopper (migration 0005, `intent/budget.py`): `inference_usage` counts calls, tokens and estimated
+>   neurons per UTC day; past `INTENT_CLEF_DAILY_NEURONS` (9,000 of the free 10,000) the call is skipped
+>   (`unknown`, a warning in the trace) until 00:00 UTC, and Cloudflare's own "allocation used up" (429, code
+>   3036) marks the day as used up. `dnd intent usage` shows it; docs/cloudflare-workers-ai.md is the setup and
+>   limits guide. Each Clef call is a Langfuse generation (`clef-decision`) under `intent-clef`: request,
+>   probabilities, tokens, list-price cost, neurons.
+> - Phase 1 does not wait at all (no 300 ms budget): results are saved whenever they finish, after the
+>   query_log row exists. The budget only matters for routing (phase 2).
+> - Intent eval on 147 hand-labeled questions: rules 0.93 accuracy / 0.92 macro-F1 (<1 ms), clef-2 0.99 /
+>   0.99. Both optimistic: A's keywords and B's option descriptions were written while looking at the set's
+>   misses. B is active, A runs in shadow mode; if B cannot start, A becomes the active one.
+> - Not built yet: classifiers C and D, `dnd intent gen-synthetic` / `train`, a backfill command, the
+>   daily roll-up table. Those belong to M9.
+
 **Goal:** before (or next to) retrieval, a fast, cheap "System 1" model decides what kind of question it is. "System 1" means the fast, intuitive kind of thinking, as opposed to the slow, deliberate "System 2" of the main RAG LLM. **First job: logging.** It should show which types of questions people ask most. **Second job, optional and later:** help retrieval and routing.
 
 ### 14.1 Labels
@@ -682,7 +721,7 @@ class QueryIntent(BaseModel):
 | # | Classifier | How | Expected latency / cost | Labels needed |
 |---|---|---|---|---|
 | A | **Rules + title lookup** (baseline) | Match the query against known page titles (`raw_pages.title`, trigram/aho-corasick) → category of the matched page; keyword lists ("cast", "spell slot" → spell) | <5 ms, free | none |
-| B | **Small LLM, structured output** | `init_chat_model("google_genai:gemini-2.5-flash-lite", temperature=0).with_structured_output(QueryIntent)` with a short few-shot prompt | ~200–500 ms, ~$0.01 per 1k queries | none (few-shot) |
+| B | **Hosted decision model** ("System One", not an LLM) | Cloudflare Workers AI `clef-flash`: one `choice` question whose options are the labels with short descriptions → a probability per label (Jev, same API, as a paid alternative) | ~120–350 ms, free tier (10k neurons/day) | none (zero-shot) |
 | C | **Embedding classifier** | Reuse the **query embedding we already compute for vector search** → logistic regression or kNN (scikit-learn) | ~1 ms extra, free | ~1–2k labeled queries |
 | D | **Fine-tuned small encoder** (later) | ModernBERT/DistilBERT via `transformers`, multi-label head, run on CPU in the API pod | ~10–30 ms on CPU, free | ~2k+ labeled queries |
 
@@ -699,7 +738,7 @@ question ─┬─► System 1 classifier ──► intent ──► query_log +
 
 - **Logging only (phase 1):** the classifier runs **in parallel** with retrieval (`RunnableParallel`), so it adds no latency. If it fails or times out (300 ms budget), it logs `unknown` and the answer is unaffected.
 - **Routing (phase 2, behind a flag):** the intent becomes a **soft boost** in retrieval (e.g. +0.01 RRF bonus for chunks in the predicted category), applied only when `confidence ≥ 0.8`. It is never a hard filter, because a wrong label would then hide the right answer. `out_of_scope` gets a short polite reply with no retrieval and no LLM call. This phase needs a fast classifier (A or C), since it is no longer parallel.
-- **Shadow mode:** `CLASSIFIERS=rules,llm_lite,embed_lr` runs several at once; one is marked `active`, the rest are only logged. New models get tried on real traffic with no risk.
+- **Shadow mode:** `INTENT_CLASSIFIERS=rules,clef,embed_lr` runs several at once; one is marked `active`, the rest are only logged. New models get tried on real traffic with no risk.
 
 ### 14.4 Logging and analytics
 
@@ -735,7 +774,8 @@ FROM query_classifications c JOIN query_log q ON q.id = c.query_id GROUP BY 1;
 src/dnd_search/intent/
 ├── schema.py        # QueryIntent, category enum shared with the parser
 ├── rules.py         # classifier A
-├── llm.py           # classifier B (structured output)
+├── system_one.py    # classifier B (Cloudflare Clef / Jev decision model)
+├── budget.py        # daily Workers AI neuron budget (the free-tier stopper)
 ├── embed_clf.py     # classifier C (sklearn, model file loaded at startup)
 ├── registry.py      # active + shadow classifiers from config, timeouts, parallel run
 └── train.py         # synthetic question generation + training for C

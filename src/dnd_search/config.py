@@ -92,6 +92,22 @@ class Settings(BaseSettings):
     answer_cache_ttl_days: int = 7
     query_log_retention_days: int = 90
 
+    # Query classifiers ("System 1", PLAN.md §14): logged next to every question, never in its way.
+    # Classifier names: rules (local), clef (Cloudflare Workers AI decision model), jev (TypeSafe, paid).
+    intent_classifiers: str = "rules,clef"  # comma-separated; empty turns classification off
+    intent_active: str = "clef"  # tags traces and is what `dnd stats intents` reports; others run in shadow mode
+    intent_timeout_s: float = 5.0
+    # clef-2: 0.99 on the intent eval, ~16 neurons a question (~600 a day free). clef-flash (9B): 0.95, ~2.5
+    # neurons (~3,900 a day free). Past the free 10k neurons/day, Workers Free fails (logged as 'unknown').
+    intent_clef_model: str = "clef-2"
+    # The stopper: Clef calls stop for the rest of the UTC day once this many neurons are used (the free
+    # allocation is 10,000 a day per account; the rest is headroom). 0 stops Clef calls entirely.
+    intent_clef_daily_neurons: float = Field(default=9000, ge=0)
+    intent_jev_model: str = "jev-latest"
+    cloudflare_account_id: str | None = None
+    cloudflare_api_token: SecretStr | None = None  # a token with Workers AI Read + Edit
+    typesafe_api_key: SecretStr | None = None
+
     # Langfuse tracing (observability.py): on when both keys are set, a no-op otherwise.
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

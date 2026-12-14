@@ -7,6 +7,8 @@ Flow for one question:
 3. Otherwise the LLM writes the answer (streamed or not), which is cached.
 4. Every question is written to query_log (no IP address), which feedback and the cap use.
 5. With Langfuse keys set, each question is one trace whose id is the query_log id (observability.AskTrace).
+6. The query classifiers (intent/) start with the question, next to the search, and their labels are saved to
+   query_classifications once the query_log row exists. They never delay or change the answer.
 """
 
 import hashlib
@@ -16,6 +18,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +27,8 @@ from sqlalchemy import text
 
 from dnd_search.config import Settings
 from dnd_search.db.session import get_engine
+from dnd_search.intent.registry import IntentRunner
+from dnd_search.intent.schema import ClassifierResult
 from dnd_search.observability import AskTrace, score_feedback
 from dnd_search.rag.chain import RagService, extract_citations
 from dnd_search.rag.prompts import PROMPT_VERSION
@@ -45,6 +50,7 @@ class Prepared:
     cached_answer: str | None
     over_limit: bool
     trace: AskTrace
+    intents: list[Future[ClassifierResult]] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
 
 
@@ -93,9 +99,10 @@ def source_list(docs: list[Document]) -> list[dict[str, Any]]:
 
 
 class QAService:
-    def __init__(self, settings: Settings, rag: RagService):
+    def __init__(self, settings: Settings, rag: RagService, intents: IntentRunner | None = None):
         self.settings = settings
         self.rag = rag
+        self.intents = intents
 
     def prepare(self, question: str, filters: SearchFilters, k: int | None, session_id: str) -> Prepared:
         query_id = uuid.uuid4()
@@ -106,10 +113,14 @@ class QAService:
             filters=_filters_json(filters, k),
             version=PROMPT_VERSION,
         )
+        intents = self.intents.start(question, trace) if self.intents else []
         try:
-            return self._prepare(query_id, trace, question, filters, k)
+            prep = self._prepare(query_id, trace, question, filters, k)
+            prep.intents = intents
+            return prep
         except Exception as exc:
             trace.end(error=f"search failed: {type(exc).__name__}")
+            trace.close_intents()
             raise
 
     def _prepare(
@@ -147,6 +158,7 @@ class QAService:
     ) -> list[int]:
         """Log the question (and cache a fresh answer), and close its trace. Returns the cited source numbers."""
         cited = [c.number for c in extract_citations(answer, prep.docs)]
+        logged = False
         try:
             self._log(
                 prep,
@@ -158,6 +170,7 @@ class QAService:
                 llm_used=llm_used,
                 cited=cited,
             )
+            logged = True
         finally:
             prep.trace.end(
                 output={"answer": answer},
@@ -171,6 +184,10 @@ class QAService:
                 },
                 error=error,
             )
+            if not (logged and self.intents and prep.intents):
+                prep.trace.close_intents()  # no labels will be recorded for this question
+        if logged and self.intents and prep.intents:
+            self.intents.record(prep.query_id, prep.intents, on_result=prep.trace.record_intent)
         return cited
 
     def _log(

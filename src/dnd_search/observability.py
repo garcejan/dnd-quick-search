@@ -4,6 +4,9 @@ One web question is one trace, and its trace id is the query_log id (`query_id.h
 and its 👍/👎 score can be joined:
 
     dnd-ask (span: question, filters → answer, outcome)
+      ├─ intent-rules (span: → label; opened with the question, ended when the label is ready)
+      ├─ intent-clef (span: question → label)
+      │    └─ clef-decision (generation: request → probabilities; input tokens, neurons, cost, daily budget)
       ├─ dnd-retrieve (retriever: query → ranked chunks with scores)
       └─ dnd-generate (chain → ChatGoogleGenerativeAI generation: prompt, tokens, cost, latency)
 
@@ -77,6 +80,80 @@ def shutdown() -> None:
             log.exception("could not shut down Langfuse")
 
 
+class ModelCall:
+    """One model call recorded as a Langfuse generation; every method is a no-op when tracing is off."""
+
+    def __init__(self, observation: Any | None = None):
+        self._obs = observation
+
+    def end(
+        self,
+        *,
+        output: Any = None,
+        usage_details: dict[str, int] | None = None,
+        cost_details: dict[str, float] | None = None,
+        metadata: dict[str, Any] | None = None,
+        error: str | None = None,
+        level: str | None = None,
+    ) -> None:
+        if self._obs is None:
+            return
+        fields = {
+            "output": output,
+            "usage_details": usage_details,
+            "cost_details": cost_details,
+            "metadata": metadata,
+            "level": level or ("ERROR" if error else None),
+            "status_message": error,
+        }
+        try:
+            self._obs.update(**{k: v for k, v in fields.items() if v is not None})
+            self._obs.end()
+        except Exception:
+            log.exception("could not end a Langfuse generation")
+        finally:
+            self._obs = None
+
+
+class TraceParent:
+    """A place in a trace (trace id + parent span) where code without LangChain records its own model calls."""
+
+    def __init__(self, trace_id: str, parent_span_id: str, session_id: str | None = None):
+        self.trace_id = trace_id
+        self.parent_span_id = parent_span_id
+        self.session_id = session_id
+
+    def generation(
+        self,
+        name: str,
+        *,
+        model: str,
+        input: Any,
+        model_parameters: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ModelCall:
+        client = get_client()
+        if client is None:
+            return ModelCall()
+        try:
+            from langfuse import propagate_attributes
+
+            with propagate_attributes(session_id=self.session_id):
+                obs = client.start_observation(
+                    trace_context={"trace_id": self.trace_id, "parent_span_id": self.parent_span_id},
+                    name=name,
+                    as_type="generation",
+                    model=model,
+                    input=input,
+                    model_parameters=model_parameters,
+                    metadata=metadata,
+                )
+            return ModelCall(obs)
+        except Exception:
+            log.exception("could not start a Langfuse generation")
+            return ModelCall()
+
+
 def get_callbacks(trace_context: dict[str, str] | None = None) -> list[BaseCallbackHandler]:
     """LangChain callbacks that send a run to Langfuse, under `trace_context` if given."""
     client = get_client()
@@ -129,6 +206,9 @@ class AskTrace:
         self.session_id = session_id
         self._span: Any | None = None
         self.active = False  # True once a root span exists; stays True after end() (query_log.trace_id)
+        self._root_id: str | None = None
+        self._intent_spans: dict[str, Any] = {}  # classifier name → its open span (see start_intent)
+        self._intent_lock = threading.Lock()
         client = get_client()
         if client is None:
             return
@@ -148,6 +228,7 @@ class AskTrace:
         except Exception:
             log.exception("could not start the Langfuse trace")
         self.active = self._span is not None
+        self._root_id = self._span.id if self._span is not None else None
 
     def callbacks(self) -> list[BaseCallbackHandler]:
         if self._span is None:
@@ -171,3 +252,87 @@ class AskTrace:
             log.exception("could not end the Langfuse trace")
         finally:
             self._span = None
+
+    def start_intent(self, classifier: str, question: str) -> TraceParent | None:
+        """Open the `intent-<classifier>` span when the classifier starts, so its timing is real;
+        `record_intent` ends it with the label. Returns where the classifier can record its own model call
+        (a generation under the span), or None when tracing is off."""
+        client = get_client()
+        if client is None or self._root_id is None:
+            return None
+        try:
+            from langfuse import propagate_attributes
+
+            with propagate_attributes(session_id=self.session_id):
+                span = client.start_observation(
+                    trace_context={"trace_id": self.trace_id, "parent_span_id": self._root_id},
+                    name=f"intent-{classifier}",
+                    as_type="span",
+                    input={"question": question},
+                )
+        except Exception:
+            log.exception("could not start the Langfuse intent span")
+            return None
+        with self._intent_lock:
+            self._intent_spans[classifier] = span
+        return TraceParent(self.trace_id, span.id, self.session_id)
+
+    def record_intent(self, result: Any) -> None:
+        """Add a query classifier's label to the trace (it may arrive after the trace's root span ended).
+
+        Ends the classifier's `intent-<name>` span (or creates one, if start_intent did not run) with the label;
+        the active classifier also tags the trace (`intent:spell`), so Langfuse can filter and count questions
+        by category.
+        """
+        client = get_client()
+        if client is None or self._root_id is None:
+            return
+        try:
+            from langfuse import propagate_attributes
+
+            intent = result.intent.model_dump() if result.intent is not None else None
+            tags = [f"intent:{result.primary}"] if result.is_active else None
+            fields: dict[str, Any] = {
+                "output": intent,
+                "metadata": {
+                    "classifier_version": result.version,
+                    "active": result.is_active,
+                    "latency_ms": result.latency_ms,
+                    **({"usage": result.usage} if result.usage else {}),
+                },
+                # A classifier that chose not to call its model (e.g. the daily budget is used up) is a warning.
+                "level": None if not result.error else "WARNING" if result.skipped else "ERROR",
+                "status_message": result.error,
+            }
+            with self._intent_lock:
+                span = self._intent_spans.pop(result.classifier, None)
+            if span is None:
+                with propagate_attributes(tags=tags, session_id=self.session_id):
+                    span = client.start_observation(
+                        trace_context={"trace_id": self.trace_id, "parent_span_id": self._root_id},
+                        name=f"intent-{result.classifier}",
+                        as_type="span",
+                        **fields,
+                    )
+            else:
+                span.update(**{k: v for k, v in fields.items() if v is not None})
+                if tags:
+                    # Tags are trace attributes that the SDK only sets when a span is created (through
+                    # propagate_attributes); the label is known only now, so set the same attribute directly.
+                    from langfuse._client.attributes import LangfuseOtelSpanAttributes
+
+                    span._otel_span.set_attribute(LangfuseOtelSpanAttributes.TRACE_TAGS, tags)
+            span.end()
+        except Exception:
+            log.exception("could not add the intent to the Langfuse trace")
+
+    def close_intents(self) -> None:
+        """End intent spans whose labels will never be recorded (the question failed before logging)."""
+        with self._intent_lock:
+            spans, self._intent_spans = list(self._intent_spans.values()), {}
+        for span in spans:
+            try:
+                span.update(level="WARNING", status_message="label not recorded")
+                span.end()
+            except Exception:
+                log.exception("could not end a Langfuse intent span")

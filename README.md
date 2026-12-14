@@ -28,7 +28,7 @@ password, with rate limits and a daily cost cap.
 | **Retrieval quality** | hybrid **hit@5 0.95, MRR 0.87** on a 42-question golden set (vs. 0.79 / 0.66 for full-text alone) |
 | **Running cost** | indexing and search: $0 (local embeddings); one Gemini call per new question, capped per day |
 | **Stack** | Python 3.15 · FastAPI · PostgreSQL 17 + pgvector · SQLAlchemy 2 + Alembic · LangChain (LCEL) · sentence-transformers · Gemini · uv · GitHub Actions |
-| **Quality gates** | 76 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
+| **Quality gates** | 110 tests (unit + real Postgres), ruff, mypy, CodeQL, gitleaks, dependency review on every PR |
 
 The code is under the [MIT License](LICENSE). Wiki content is licensed under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Every chunk
@@ -285,8 +285,8 @@ erDiagram
     chunks }o..o{ fts_lexemes : "word counts from tsv"
     query_log }o..o{ raw_pages : "retrieved (JSON list of URLs)"
     answer_cache |o..o{ query_log : "same question served from cache"
-    query_log ||--o{ query_classifications : "planned (M8)"
-    query_log ||--o| query_labels : "planned (M8)"
+    query_log ||--o{ query_classifications : "labels per classifier"
+    query_log ||--o| query_labels : "hand-checked label"
 
     raw_pages {
         text url PK "page URL"
@@ -363,7 +363,7 @@ erDiagram
     query_classifications {
         bigserial id PK
         uuid query_id FK
-        text classifier "rules, llm_lite, embed_lr"
+        text classifier "rules, clef, jev"
         text classifier_version
         boolean is_active "routing vs. shadow"
         text primary_category
@@ -375,11 +375,20 @@ erDiagram
         text primary_category "human or teacher label"
         text labeled_by
     }
+
+    inference_usage {
+        date day PK "UTC"
+        text provider PK "cloudflare-workers-ai"
+        int calls
+        bigint input_tokens
+        float neurons "vs. INTENT_CLEF_DAILY_NEURONS"
+        timestamptz exhausted_at "Cloudflare said: used up"
+    }
 ```
 
 Solid lines are foreign keys. Dotted lines are links kept in data, not enforced by the database. The two
-`query_*` tables at the bottom are planned (§12, M8), and they are added by a migration that only creates new
-tables. Today's tables, in three groups:
+`query_*` tables at the bottom (M8) were added by a migration that only creates new tables, and deleting a
+`query_log` row (retention) deletes its labels too. Today's tables, in three groups:
 
 | Group | Table | What it holds | Key points |
 |---|---|---|---|
@@ -519,6 +528,36 @@ tracked through Yes/No feedback in `query_log`; an LLM-as-judge eval over logged
 uv run python eval/run_eval.py --show-misses
 ```
 
+**Query classifiers** ("System 1", M8). Every question is also labeled with what it is about (spell, class,
+subclass, lineage, feat, background, item, rules, character creation, lore, other, out of scope) by two
+classifiers that run next to the search and never delay the answer. Neither is an LLM: the second is a
+**decision model** ("System One"), which reads the question once and returns a probability for each label,
+with no text generation. `eval/intent_golden.jsonl` holds 147
+hand-labeled questions, 8–16 per label, including injection attempts and other games:
+
+| Classifier | Accuracy | Macro-F1 | p50 / p95 latency | Cost |
+|---|---|---|---|---|
+| `rules`: page-title lookup + keyword lists | 0.93 | 0.92 | < 1 ms | free |
+| **`clef`** (default): Cloudflare Workers AI `@cf/cloudflare/clef-2`, one `choice` over the 12 labels | **0.99** | **0.99** | 181 / 343 ms | ~740 input tokens ≈ 16 neurons: ~600 questions/day on the free 10k neurons |
+| `clef` with `INTENT_CLEF_MODEL=clef-flash` (9B) | 0.95 | 0.95 | 119 / 351 ms | ≈ 2.5 neurons: ~3,900 questions/day free |
+| `clef-flash` without the title hints | 0.84 | 0.83 | 118 / 347 ms | |
+| `jev` (optional): TypeSafe AI's Jev, same API shape | not run | | | $0.042 per 1M input tokens, no free tier |
+
+All numbers are optimistic: the rules keyword lists and the Clef option descriptions were written while looking
+at this set's misses. The honest test is real logged questions, labeled over time in `query_labels`. Before the
+call, the rules classifier's title index finds the page names in the question; they go to Clef with their
+categories as hints ("extract, then decide"), which is what lifted clef-flash from 0.84 to 0.95 (named
+subclasses and feats were being labeled as their class). `clef` is the active classifier; the rules one runs
+in shadow mode, so `dnd stats intents` shows how often they agree. A decision model only picks labels, so the
+entities (`Fireball`, `Wizard`) also come from that title index. `clef` needs
+`CLOUDFLARE_ACCOUNT_ID` and a `CLOUDFLARE_API_TOKEN` with Workers AI Read + Edit; without them only
+`rules` runs (and becomes the active one). Workers AI allows 500 requests a minute for these models.
+
+```bash
+uv run python eval/run_intent_eval.py --show-misses   # rules + clef
+uv run python eval/run_intent_eval.py -c clef -c jev --usd-in 0.038   # compare the two decision models
+```
+
 ## 6. Answer generation and guardrails
 
 Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa.py`](src/dnd_search/api/qa.py).
@@ -548,6 +587,7 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 | Daily answer cap | 500 written answers (all users) | Over the cap, the app returns the matching pages with a note instead of an LLM answer |
 | Per-IP limits | 10 questions/min, 100/day; search 60/min | Stops a single client from burning the budget |
 | Output limit | 800 tokens | Bounds the cost of each answer |
+| Clef neuron budget | 9,000 neurons per UTC day | Query classification stops calling Cloudflare before the free 10,000 are gone; the question is still answered. `dnd intent usage` shows the count. Setup and Cloudflare-side limits: [docs/cloudflare-workers-ai.md](docs/cloudflare-workers-ai.md) |
 
 ### Security
 - **Access:** one shared password (argon2id hash), no user accounts. After login: a signed, HttpOnly,
@@ -577,20 +617,30 @@ Source: [`src/dnd_search/rag/`](src/dnd_search/rag/) and [`src/dnd_search/api/qa
 ### Observability
 - `/healthz` (the process is up) and `/readyz` (the database answers and the index isn't empty).
 - `query_log`: latency, the categories retrieved, whether the answer was cached or limited, and user feedback.
-  Plain SQL answers questions like "which categories get 👎 most often?".
+- `query_classifications`: what each question is about, per classifier. `dnd stats intents --since 7d` prints
+  the category mix, the most-asked spells, classes and items, the share of 👎 per category, and how often each
+  classifier agrees with retrieval and with the active one.
 - **Langfuse** traces, on when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (in `.env` or the
   environment). Each web question is **one trace whose id is the `query_log` id**, so a log row, its trace and
   its feedback join on one key:
 
   ```
   dnd-ask         question + filters → answer; metadata: cached, limited, llm_used, cited, latency
+  ├─ intent-rules   question → label (<1 ms)
+  ├─ intent-clef    question → label
+  │  └─ clef-decision  Clef generation: request → every label's probability; input tokens, cost,
+  │                    neurons, neurons used today vs. the daily budget (~200 ms)
   ├─ dnd-retrieve   query → ranked chunks with scores (~200 ms)
   └─ dnd-generate   prompt → ChatGoogleGenerativeAI generation: model, input/output tokens → cost (~1 s)
   ```
 
   Traces carry the login session id (Langfuse groups a user's questions into a session), the environment
   (`ENV`) and the prompt version, so answers can be compared across prompt changes. Cached and limited answers
-  are traced too, without a generation. A failed answer marks the trace `ERROR`. 👍/👎 become a
+  are traced too, without a generation. A failed answer marks the trace `ERROR`. Each classifier is an
+  `intent-<name>` span, opened with the question and closed with its label; the active one tags the trace
+  (`intent:spell`) for filtering in Langfuse. The Clef call under it is a generation, so Langfuse shows its
+  latency, tokens and cost like any model call (filter by name `clef-decision`); a call skipped by the daily
+  neuron budget is a warning on the span instead. 👍/👎 become a
   `user_feedback` score (1 / −1) on the trace. `LANGFUSE_SAMPLE_RATE` traces only a share of questions.
   Question text goes to Langfuse, so use Langfuse's EU region or self-host it if that matters. Tracing failures
   never break answering, and without keys it is a no-op.
@@ -656,6 +706,9 @@ the same volume. The compose jobs embed in batches of 8 (`LOCAL_EMBED_BATCH_SIZE
 | `dnd serve [--reload]` | Run the web app and API |
 | `dnd auth hash-password` | Make an `APP_PASSWORD_HASH` (asks for the password, prints the hash) |
 | `dnd logs purge` | Delete query logs older than `QUERY_LOG_RETENTION_DAYS` and expired cached answers |
+| `dnd intent classify "question" [-c rules]` | Show what each query classifier says about a question (nothing saved) |
+| `dnd stats intents [--since 7d]` | Category mix, most-asked things, 👎 per category, and classifier comparison |
+| `dnd intent usage [--days 7]` | Workers AI neurons Clef used per UTC day, against `INTENT_CLEF_DAILY_NEURONS` |
 
 Unearthed Arcana and homebrew content is indexed, but left out of results unless you ask for it.
 
@@ -693,7 +746,7 @@ uv run mypy
 uv run python eval/run_eval.py --show-misses
 ```
 
-- **76 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
+- **100 tests**, and none needs an API key or a Langfuse account: parser tests run on saved wiki pages (`tests/fixtures/pages`: a
   spell, a class, a subclass, a lineage with tabs, an item, a feat, a background, a list page), and the
   pipeline and API tests use fake embeddings and a fake LLM.
 - **Database tests run against real Postgres + pgvector** (a separate `dnd_test` database), not mocks, because
@@ -720,6 +773,7 @@ src/dnd_search/
   web/dist/           the built web UI (git-ignored; `npm --prefix frontend run build`)
   db/                 SQLAlchemy models and Alembic migrations
   observability.py    Langfuse: one trace per question, feedback scores; a no-op without keys
+  intent/             query classifiers ("System 1"): rules, small LLM, runner that logs their labels
 frontend/             web UI: Vite, React, TypeScript, Tailwind CSS, Motion, React Three Fiber
 eval/                 golden questions and the retrieval eval
 tests/                unit and database tests, HTML fixtures
@@ -732,19 +786,21 @@ PLAN.md               full design, milestones and decision log
 
 ## 12. Status and roadmap
 
-**Done (M0–M6):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
+**Done (M0–M6, M8):** crawler and raw store, chunking and local embeddings, hybrid retrieval with an eval
 harness, the RAG chain, the CLI, the FastAPI app with streaming UI, auth, rate limits, cost cap, answer cache,
 query log with feedback, CI with security scanning, and one Docker image (non-root, model baked in, runs
 offline) with a compose stack and an image build, smoke test and Trivy scan in CI, and Langfuse tracing
-(one trace per question with retrieval and generation spans, token cost, session, feedback scores).
+(one trace per question with retrieval and generation spans, token cost, session, feedback scores), and
+query classifiers that label every question in shadow mode, with an eval set and `dnd stats intents`.
 
 **Next**, in order (details in [PLAN.md](PLAN.md)):
 
 | Milestone | What | Why |
 |---|---|---|
 | M7 | Cloud deployment: managed Postgres with pgvector in a private network, the API as a container behind HTTPS, ingest as a scheduled job, migrations as a one-off job, deploy from GitHub Actions with OIDC (no stored cloud secrets), rollback to the previous image | Run it for real |
-| M8 | Query classifier ("System 1"): rules first, then a small model, logged in shadow mode next to the live path | Know what people ask; route or short-circuit out-of-scope questions |
 | M9 | Trained classifier + routing, kept only if the retrieval eval doesn't drop | Measure before adding complexity |
+
+M7 waits for the Azure details (subscription, region, domain, staging). M9 needs labeled real questions first.
 
 **What would change at 10× the traffic:** move rate limits to Redis so replicas share them; put a
 connection pooler (PgBouncer) in front of Postgres; run several API replicas (the index is already

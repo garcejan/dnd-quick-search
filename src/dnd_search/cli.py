@@ -18,6 +18,10 @@ auth_app = typer.Typer(help="Login password.", no_args_is_help=True)
 logs_app = typer.Typer(help="Query log maintenance.", no_args_is_help=True)
 app.add_typer(auth_app, name="auth")
 app.add_typer(logs_app, name="logs")
+intent_app = typer.Typer(help='Query classifiers ("System 1").', no_args_is_help=True)
+stats_app = typer.Typer(help="Usage statistics from the query log.", no_args_is_help=True)
+app.add_typer(intent_app, name="intent")
+app.add_typer(stats_app, name="stats")
 
 
 @app.callback()
@@ -197,3 +201,138 @@ def logs_purge(days: Annotated[int | None, typer.Option(help="Keep this many day
             {"d": settings.answer_cache_ttl_days},
         ).rowcount
     typer.echo(f"deleted {logs} query log rows older than {keep} days and {cache} stale cached answers")
+
+
+@intent_app.command("classify")
+def intent_classify(
+    question: str,
+    classifier: Annotated[
+        list[str] | None, typer.Option("--classifier", "-c", help="Default: INTENT_CLASSIFIERS.")
+    ] = None,
+) -> None:
+    """Show what each classifier says about a question (nothing is saved)."""
+    from dnd_search.db.session import get_engine
+    from dnd_search.intent.registry import build_classifiers
+
+    settings = get_settings()
+    if classifier:
+        settings = settings.model_copy(update={"intent_classifiers": ",".join(classifier)})
+    for clf in build_classifiers(settings, get_engine()):
+        r = clf.run(question)
+        if r.intent is None:
+            typer.echo(f"{clf.name:<9} {r.latency_ms:>5} ms  unknown  ({r.error})")
+            continue
+        i = r.intent
+        extra = f" + {', '.join(i.secondary)}" if i.secondary else ""
+        typer.echo(f"{clf.name:<9} {r.latency_ms:>5} ms  {i.primary}{extra}  conf={i.confidence:.2f}  {i.entities}")
+
+
+@intent_app.command("usage")
+def intent_usage(days: Annotated[int, typer.Option(help="How many UTC days to show.")] = 7) -> None:
+    """Workers AI neurons used by Clef per UTC day, against INTENT_CLEF_DAILY_NEURONS (the stopper)."""
+    from sqlalchemy import text
+
+    from dnd_search.db.session import get_engine
+    from dnd_search.intent.budget import CLOUDFLARE
+
+    limit = get_settings().intent_clef_daily_neurons
+    with get_engine().connect() as conn:
+        rows = conn.execute(
+            text(
+                """SELECT day, calls, input_tokens, neurons, skipped, exhausted_at FROM inference_usage
+                   WHERE provider = :p AND day > (now() AT TIME ZONE 'utc')::date - :days ORDER BY day DESC"""
+            ),
+            {"p": CLOUDFLARE, "days": days},
+        ).all()
+    typer.echo(f"Cloudflare Workers AI (Clef), daily budget {limit:,.0f} of the free 10,000 neurons; resets 00:00 UTC")
+    if not rows:
+        typer.echo("no calls counted yet")
+        return
+    typer.echo(f"{'day (UTC)':<11} {'calls':>6} {'tokens':>9} {'neurons':>9} {'budget':>7} {'skipped':>8}")
+    for day, calls, tokens, neurons, skipped, exhausted in rows:
+        share = f"{neurons / limit:.0%}" if limit else "-"
+        note = "  Cloudflare: free allocation used up" if exhausted else ""
+        typer.echo(f"{day!s:<11} {calls:>6} {tokens:>9,} {neurons:>9,.0f} {share:>7} {skipped:>8}{note}")
+
+
+def _interval(since: str) -> str:
+    unit = {"d": "days", "h": "hours", "w": "weeks"}.get(since[-1:])
+    if unit is None or not since[:-1].isdigit():
+        raise typer.BadParameter("use a number and d, h or w, e.g. 7d")
+    return f"{int(since[:-1])} {unit}"
+
+
+@stats_app.command("intents")
+def stats_intents(
+    since: Annotated[str, typer.Option(help="Time window, e.g. 24h, 7d, 4w.")] = "30d",
+    top: Annotated[int, typer.Option(help="How many entities to list.")] = 10,
+) -> None:
+    """What people ask: category mix, most-asked things, 👎 per category, and how the classifiers compare."""
+    from sqlalchemy import text
+
+    from dnd_search.db.session import get_engine
+
+    window = {"since": _interval(since)}
+    recent = "c.created_at > now() - CAST(:since AS interval)"
+    with get_engine().connect() as conn:
+        total = conn.execute(
+            text("SELECT count(*) FROM query_log WHERE ts > now() - CAST(:since AS interval)"), window
+        ).scalar_one()
+        mix = conn.execute(
+            text(
+                f"""SELECT c.primary_category AS category, count(*) AS n,
+                      count(*) FILTER (WHERE q.feedback = -1) AS down, count(q.feedback) AS rated
+                    FROM query_classifications c JOIN query_log q ON q.id = c.query_id
+                    WHERE c.is_active AND {recent} GROUP BY 1 ORDER BY 2 DESC"""
+            ),
+            window,
+        ).all()
+        entities = conn.execute(
+            text(
+                f"""SELECT e AS entity, count(*) AS n FROM query_classifications c, unnest(c.entities) AS e
+                    WHERE c.is_active AND {recent} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT :top"""
+            ),
+            {**window, "top": top},
+        ).all()
+        classifiers = conn.execute(
+            text(
+                f"""SELECT c.classifier, c.classifier_version AS version, bool_or(c.is_active) AS active,
+                      count(*) AS n, avg((c.error IS NOT NULL)::int) AS failed,
+                      percentile_cont(0.5) WITHIN GROUP (ORDER BY c.latency_ms) AS p50,
+                      percentile_cont(0.95) WITHIN GROUP (ORDER BY c.latency_ms) AS p95,
+                      avg((c.primary_category = ANY(q.retrieved_categories))::int)
+                        FILTER (WHERE c.primary_category IN
+                          ('spell','class','subclass','lineage','feat','background','item','rules')
+                          AND q.retrieved_categories <> '{{}}') AS retrieval_agree,
+                      avg((c.primary_category = a.primary_category)::int)
+                        FILTER (WHERE NOT c.is_active AND a.primary_category <> 'unknown') AS active_agree
+                    FROM query_classifications c
+                    JOIN query_log q ON q.id = c.query_id
+                    LEFT JOIN query_classifications a ON a.query_id = c.query_id AND a.is_active
+                    WHERE {recent} GROUP BY 1, 2 ORDER BY 3 DESC, 4 DESC"""
+            ),
+            window,
+        ).all()
+
+    def pct(x) -> str:
+        return "   -" if x is None else f"{100 * float(x):3.0f}%"
+
+    typer.echo(f"Questions in the last {since}: {total}\n")
+    classified = sum(r.n for r in mix)
+    typer.echo("Category (active classifier)   questions   share   👎 of rated")
+    for r in mix:
+        down = f"{r.down}/{r.rated}" if r.rated else "-"
+        typer.echo(f"  {r.category:<28} {r.n:>9}   {pct(r.n / classified)}   {down}")
+    if not mix:
+        typer.echo("  (no classified questions yet)")
+    typer.echo("\nMost-asked things")
+    for r in entities:
+        typer.echo(f"  {r.n:>5}  {r.entity}")
+    typer.echo("\nClassifier                          rows  failed   p50 ms   p95 ms  agrees w/ retrieval  w/ active")
+    for r in classifiers:
+        name = f"{r.classifier}{' *' if r.active else ''}"
+        typer.echo(
+            f"  {name:<12} {r.version[:20]:<20} {r.n:>5}  {pct(r.failed)}  {r.p50 or 0:>7.0f}  {r.p95 or 0:>7.0f}"
+            f"  {pct(r.retrieval_agree):>19}  {pct(r.active_agree):>9}"
+        )
+    typer.echo("\n* active. 'agrees w/ retrieval': the predicted category is among the categories of the pages found.")

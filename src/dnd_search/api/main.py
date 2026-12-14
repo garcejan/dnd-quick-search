@@ -39,6 +39,7 @@ from dnd_search.api.schemas import (
 )
 from dnd_search.config import Settings, get_settings
 from dnd_search.db.session import get_engine
+from dnd_search.intent.registry import IntentRunner
 from dnd_search.observability import flush as flush_traces
 from dnd_search.rag.chain import RagService, build_llm
 from dnd_search.retrieval.hybrid import SearchFilters, search
@@ -99,13 +100,17 @@ def _filters(f: Filters) -> SearchFilters:
     )
 
 
-def create_app(settings: Settings | None = None, rag: RagService | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, rag: RagService | None = None, intents: IntentRunner | None = None
+) -> FastAPI:
     """Build the app. Tests pass their own `rag` (fake embedder and LLM)."""
     settings = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
+        if app.state.intents is not None:
+            app.state.intents.shutdown()  # save the labels still being computed
         flush_traces()  # send buffered Langfuse spans before the process exits
 
     app = FastAPI(
@@ -124,6 +129,7 @@ def create_app(settings: Settings | None = None, rag: RagService | None = None) 
     app.state.auth = Auth(settings)
     app.state.limiter = RateLimiter()
     app.state.rag = rag
+    app.state.intents = intents
 
     def get_rag(request: Request) -> RagService:
         if request.app.state.rag is None:  # built on first use, so /healthz works before models load
@@ -132,8 +138,13 @@ def create_app(settings: Settings | None = None, rag: RagService | None = None) 
             request.app.state.rag = RagService(settings, get_embedder(settings), build_llm(settings))
         return request.app.state.rag
 
-    def get_qa(rag: RagService = Depends(get_rag)) -> QAService:
-        return QAService(settings, rag)
+    def get_intents(request: Request) -> IntentRunner | None:
+        if request.app.state.intents is None and settings.intent_classifiers.strip():
+            request.app.state.intents = IntentRunner.from_settings(settings, get_engine())
+        return request.app.state.intents
+
+    def get_qa(rag: RagService = Depends(get_rag), intents: IntentRunner | None = Depends(get_intents)) -> QAService:
+        return QAService(settings, rag, intents)
 
     def limit(request: Request, name: str, limits: list[tuple[int, int]]) -> None:
         enforce(request.app.state.limiter, f"{name}:{client_ip(request)}", limits)
